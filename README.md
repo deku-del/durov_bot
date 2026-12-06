@@ -8,7 +8,12 @@
 
 ## Структура проекта
 
-- `prompt.py` — системный промпт Zoan (роль, правила, ограничения, JSON-формат).
+- `storage.py` — абстракции репозиториев (`ApartmentRepository`, `FaqRepository`, `LeadRepository`, `EscalationRepository`, `SessionStore`) и встроенная реализация `SqliteStorage` для лёгкого перехода на любую БД.
+- `prompt.py` — системный промпт Zoan (`SYSTEM_PROMPT`) и спецификация архитектуры (`BOT_SPEC_PROMPT`).
+- `agent_contracts.md` — единый контракт `AgentDecision`, `ToolResult` и whitelist инструментов для интеграции с внешним FastAPI-контуром.
+- `golden_scenarios.json` — 20 эталонных сценариев (`answer`, `ask_clarification`, `toolcall`, `escalate`, `safety`).
+- `eval_20_cases.py` — прогон 20 golden-сценариев и расчёт MVP-метрик.
+- `test_report.md` — журнал версий промпта (`PROMPT_VERSION`) и результатов тестирования.
 - `schemas.py` — строгая Pydantic-валидация ответов LLM (`ZoanDecision`) и аргументов 7 разрешённых инструментов.
 - `tools.py` — реализация инструментов (`search_apartments`, `get_apartment`, `check_availability`, `calculate_price`, `search_faq`, `create_lead`, `escalate`) с демо-каталогом и сохранением заявок/эскалаций в `data/*.jsonl`.
 - `bot_engine.py` — движок `ZoanEngine` (история диалога, цикл `toolcall`, retry при битом JSON).
@@ -28,6 +33,9 @@
    OPENAI_API_KEY=...
    OPENAI_BASE_URL=https://api.openai.com/v1
    OPENAI_MODEL=gpt-4o-mini
+   USER_TIMEZONE=Europe/Moscow
+   # Опционально: путь к PostgreSQL-базе (например, data/zoan.db)
+   DATABASE_PATH=
    ```
 
 3. Запустите бота:

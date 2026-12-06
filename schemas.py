@@ -20,10 +20,20 @@ def _none_to_empty_str(value: Any) -> Any:
     return "" if value is None else value
 
 
+def _normalize_action(value: Any) -> Any:
+    # Сохраняем обратную совместимость со старым названием clarify как deprecated alias.
+    if isinstance(value, str) and value.strip() == "clarify":
+        return "ask_clarification"
+    return value
+
+
 SafeStrList = Annotated[list[str], BeforeValidator(_none_to_empty_list)]
 SafeStr = Annotated[str, BeforeValidator(_none_to_empty_str)]
 
-ActionType = Literal["answer", "clarify", "toolcall", "escalate"]
+ActionType = Annotated[
+    Literal["answer", "ask_clarification", "toolcall", "escalate"],
+    BeforeValidator(_normalize_action),
+]
 ToolName = Literal[
     "search_apartments",
     "get_apartment",
@@ -41,7 +51,8 @@ UrgencyType = Literal["low", "normal", "high", "emergency"]
 class SearchApartmentsArgs(BaseModel):
     # extra="forbid" защищает от галлюцинаций LLM: модель не сможет прокинуть
     # произвольные/недокументированные поля в бэкенд-обработчик.
-    model_config = ConfigDict(extra="forbid")
+    # str_strip_whitespace=True не даёт пустым строкам вроде "   " пройти min_length=1.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     city: str = Field(min_length=1)
     check_in: date | None = None
@@ -66,13 +77,13 @@ class SearchApartmentsArgs(BaseModel):
 
 
 class GetApartmentArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     apartment_id: str = Field(min_length=1)
 
 
 class CheckAvailabilityArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     apartment_id: str = Field(min_length=1)
     check_in: date
@@ -87,7 +98,7 @@ class CheckAvailabilityArgs(BaseModel):
 
 
 class CalculatePriceArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     apartment_id: str = Field(min_length=1)
     check_in: date
@@ -104,14 +115,14 @@ class CalculatePriceArgs(BaseModel):
 
 
 class SearchFaqArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     query: str = Field(min_length=1)
     apartment_id: str | None = None
 
 
 class CreateLeadArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     summary: str = Field(min_length=1)
     name: str | None = None
@@ -132,7 +143,7 @@ class CreateLeadArgs(BaseModel):
 
 
 class EscalateArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     reason: str = Field(min_length=1)
     urgency: UrgencyType | None = None
@@ -152,7 +163,7 @@ TOOL_ARG_SCHEMAS: dict[ToolName, type[BaseModel]] = {
 
 class ToolCall(BaseModel):
     # extra="forbid" не даёт модели добавить к вызову лишние служебные ключи.
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: ToolName
     arguments: dict[str, Any] = Field(default_factory=dict)
@@ -195,7 +206,7 @@ class ZoanDecision(BaseModel):
     clarify_questions: SafeStrList = Field(default_factory=list)
     tool: ToolCall | None = None
     extracted_parameters: ExtractedParameters = Field(default_factory=ExtractedParameters)
-    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     needs_human: bool = False
 
     @model_validator(mode="after")
@@ -203,10 +214,29 @@ class ZoanDecision(BaseModel):
         # Гарантируем целостность контракта: нельзя вернуть toolcall без инструмента
         # или escalate без вызова одноимённого инструмента, а аргументы валидируем сразу
         # на этапе парсинга, чтобы не допустить невалидный вызов до бизнес-логики.
+        if self.action in ("answer", "ask_clarification"):
+            # Гарантируем, что при текстовом ответе/уточнении не останется случайного tool.
+            self.tool = None
         if self.action == "toolcall" and self.tool is None:
             raise ValueError("tool must be provided when action is 'toolcall'")
-        if self.action == "escalate" and (self.tool is None or self.tool.name != "escalate"):
-            raise ValueError("tool.name must be 'escalate' when action is 'escalate'")
+        if self.action == "escalate":
+            # Даже если модель при срочной эскалации забыла объект tool, не срываем
+            # передачу оператору — автоматически формируем корректный вызов escalate.
+            if self.tool is None:
+                self.tool = ToolCall(
+                    name="escalate",
+                    arguments={
+                        "reason": self.reply.strip() or "Требуется срочная помощь оператора",
+                        "urgency": "high",
+                    },
+                )
+            elif self.tool.name != "escalate":
+                raise ValueError("tool.name must be 'escalate' when action is 'escalate'")
+            self.needs_human = True
         if self.tool is not None:
             self.tool.parse_arguments()
         return self
+
+
+# Алиас контракта для совместимости с общей учебной структурой (AgentDecision).
+AgentDecision = ZoanDecision
