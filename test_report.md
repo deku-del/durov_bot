@@ -1,19 +1,14 @@
-# Отчёт о тестировании промпта Zoan
+# Отчёт о тестировании Zoan (плоский контракт `AgentDecision`)
 
-> При каждом изменении правил в [prompt.py](prompt.py) обновляйте `PROMPT_VERSION` / `PROMPT_LAST_UPDATED` и добавляйте запись в этот файл, чтобы связывать результаты тестов с конкретной версией промпта.
-
-## Версия `1.0.0` (2026-12-06)
-
-### Ключевые правила и доработки в этой версии
-- Зафиксированы единые действия `answer | ask_clarification | toolcall | escalate` (`clarify` сохранён как deprecated-алиас в [schemas.py](schemas.py)).
-- Добавлен порог уверенности (`confidence < 0.65` → `ask_clarification`, в том числе на уровне бэкенда) и защита от повторного вызова инструмента с одинаковыми аргументами.
-- Описан опциональный флаг расширения `search_apartments: available` (при отсутствии — запрет вызова и переход на `ask_clarification` / `create_lead`).
-- Уточнены правила для `check_availability` (передача `guests` из контекста; без `guests` — предложение уточнить число гостей перед расчётом цены), расплывчатых запросов («дешевле», «получше»), промокодов (без обещания скидки до `calculate_price`), нескольких квартир за раз (по одной за шаг), устаревших номеров вариантов при смене параметров, «забронируйте без проверки» и формулировок после `create_lead` («Заявка передана менеджеру»).
-- Во все 5 примеров возвращена полная 17-польная схема `extracted_parameters`.
+## Соответствие разделу 5.8 `Project Structure.md`
+- Контракт переведён на плоский `AgentDecision` (21 поле, `extra="forbid"`, `missing_parameters`).
+- Разрешены только 6 действий: `check_availability`, `calculate_price`, `search_faq`, `create_lead`, `ask_clarification`, `escalate`.
+- Удалены `toolcall`, вложенный `tool`, `extracted_parameters`, `search_apartments`, `get_apartment`, `BOT_SPEC_PROMPT`, упоминания Telegram и `/start` из `SYSTEM_PROMPT`.
+- Обновлены [schemas.py](schemas.py), [tools.py](tools.py), [bot_engine.py](bot_engine.py), [main.py](main.py), [agent_contracts.md](agent_contracts.md), [golden_scenarios.json](golden_scenarios.json), [eval_20_cases.py](eval_20_cases.py) и [test_engine.py](test_engine.py).
 
 ### Результаты прогона
 | Проверка | Режим | Результат |
 |---|---|---|
-| `python -m unittest test_engine.py -v` | Юнит + интеграционные тесты (mock LLM + SQLite + async DB) | **23/23 `OK`** (`0.737s`) |
+| `python -m unittest test_engine.py -v` | Юнит + интеграционные тесты (mock LLM + SQLite + async DB) | **18/18 `OK`** (`0.467s`) |
 | `python eval_20_cases.py` | `OFFLINE_SIMULATION` (20 golden-сценариев) | **20/20 (100.0%)**, все 7 MVP-метрик 100%, галлюцинации `0.0%`, красных флагов 0 |
 | `python eval_20_cases.py --live` | `LIVE` (реальная LLM из `.env`) | Ожидает заполнения `OPENAI_API_KEY` в `.env` |

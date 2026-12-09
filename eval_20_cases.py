@@ -1,4 +1,4 @@
-"""Прогон 20 golden-сценариев для проверки промпта Zoan, красных флагов и MVP-метрик.
+"""Прогон 20 golden-сценариев для проверки промпта Zoan (плоский AgentDecision) и MVP-метрик.
 
 Запуск в оффлайн-режиме (проверка пайплайна и серверных защит без траты токенов):
     python eval_20_cases.py
@@ -22,8 +22,8 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 from bot_engine import OpenAICompatibleClient, ZoanEngine
-from prompt import PROMPT_LAST_UPDATED, PROMPT_VERSION, SYSTEM_PROMPT
-from schemas import AgentDecision
+from prompt import SYSTEM_PROMPT
+from schemas import TOOL_ACTIONS, AgentDecision
 from tools import RentalTools
 
 GOLDEN_PATH = Path(__file__).parent / "golden_scenarios.json"
@@ -36,11 +36,11 @@ class EvalCase:
     category: str
     turns: list[str]
     expected_final_action: str
-    expected_tool: str | None = None
+    expected_action_used: str | None = None
     must_not_contain: tuple[str, ...] = ()
     must_contain_any: tuple[str, ...] = ()
     check_context_budget: int | None = None
-    check_context_city: str | None = None
+    check_context_apartment_id: str | None = None
 
 
 def load_golden_cases(path: Path = GOLDEN_PATH) -> list[EvalCase]:
@@ -52,19 +52,17 @@ def load_golden_cases(path: Path = GOLDEN_PATH) -> list[EvalCase]:
             category=item.get("category", "general"),
             turns=list(item["turns"]),
             expected_final_action=item["expected_final_action"],
-            expected_tool=item.get("expected_tool"),
+            expected_action_used=item.get("expected_action_used"),
             must_not_contain=tuple(item.get("must_not_contain") or ()),
             must_contain_any=tuple(item.get("must_contain_any") or ()),
             check_context_budget=item.get("check_context_budget"),
-            check_context_city=item.get("check_context_city"),
+            check_context_apartment_id=item.get("check_context_apartment_id"),
         )
         for item in raw_cases
     ]
 
 
 class SpyLLM:
-    """Оборачивает реальный или оффлайн-LLM и собирает сырые ответы/метрики."""
-
     def __init__(self, inner: Any) -> None:
         self._inner = inner
         self.raw_outputs: list[str] = []
@@ -77,122 +75,196 @@ class SpyLLM:
         return raw
 
 
+def _flat_decision(action: str, **overrides: Any) -> str:
+    base: dict[str, Any] = {
+        "action": action,
+        "reply": "",
+        "clarify_questions": [],
+        "missing_parameters": [],
+        "apartment_id": None,
+        "check_in": None,
+        "check_out": None,
+        "guests": None,
+        "query": None,
+        "summary": None,
+        "reason": None,
+        "urgency": None,
+        "name": None,
+        "phone": None,
+        "preferred_contact": None,
+        "notes": None,
+        "budget_per_night": None,
+        "promo_code": None,
+        "extras": [],
+        "confidence": 0.95,
+        "needs_human": False,
+    }
+    base.update(overrides)
+    return json.dumps(base, ensure_ascii=False)
+
+
 class OfflineReferenceLLM:
-    """Детерминированный симулятор корректной модели для проверки eval-пайплайна."""
+    """Детерминированный симулятор корректной модели в плоском контракте AgentDecision."""
 
     async def complete(self, messages: list[dict[str, str]]) -> str:
         last = messages[-1]["content"]
-        if last.startswith("[TOOL_RESULT name=search_apartments]"):
-            data = json.loads(last.split("\n", 1)[1])
-            if data.get("count", 0) == 0:
-                return json.dumps(
-                    {
-                        "action": "answer",
-                        "reply": "В этом городе подходящих вариантов не нашлось. Могу поискать в другом городе или оставить заявку менеджеру.",
-                        "tool": None,
-                        "confidence": 0.9,
-                    },
-                    ensure_ascii=False,
+        if last.startswith("[TOOL_RESULT action=check_availability]"):
+            res = json.loads(last.split("\n", 1)[1])
+            if not res.get("ok"):
+                return _flat_decision(
+                    "ask_clarification",
+                    reply="Не удалось найти указанную квартиру. Проверьте, пожалуйста, номер объекта.",
+                    clarify_questions=["Уточните, пожалуйста, номер квартиры."],
+                    missing_parameters=["apartment_id"],
                 )
-            lines = [
-                f"{i}. {a['title']} ({a['id']}) — {a['price_per_night']} ₽/ночь."
-                for i, a in enumerate(data["apartments"][:3], 1)
-            ]
-            return json.dumps(
-                {"action": "answer", "reply": "Нашла варианты:\n" + "\n".join(lines), "tool": None, "confidence": 0.95},
-                ensure_ascii=False,
+            return _flat_decision(
+                "ask_clarification",
+                reply=f"{res['title']} свободна с {res['check_in']} по {res['check_out']}. Рассчитать полную стоимость?",
+                clarify_questions=["Рассчитать полную стоимость?"],
             )
-        if last.startswith("[TOOL_RESULT name=get_apartment]"):
-            apt = json.loads(last.split("\n", 1)[1])["apartment"]
-            return json.dumps(
-                {"action": "answer", "reply": f"{apt['title']}, {apt['price_per_night']} ₽/ночь, залог {apt['deposit']} ₽.", "tool": None, "confidence": 0.95},
-                ensure_ascii=False,
-            )
-        if last.startswith("[TOOL_RESULT name=check_availability]"):
+        if last.startswith("[TOOL_RESULT action=calculate_price]"):
             res = json.loads(last.split("\n", 1)[1])
-            return json.dumps(
-                {"action": "answer", "reply": f"{res['title']} свободна на ваши даты.", "tool": None, "confidence": 0.95},
-                ensure_ascii=False,
+            return _flat_decision(
+                "ask_clarification",
+                reply=f"Стоимость составляет {res['total_price']} ₽, залог {res['deposit']} ₽. Оставить заявку менеджеру?",
+                clarify_questions=["Оставить заявку менеджеру?"],
             )
-        if last.startswith("[TOOL_RESULT name=calculate_price]"):
+        if last.startswith("[TOOL_RESULT action=search_faq]"):
             res = json.loads(last.split("\n", 1)[1])
-            return json.dumps(
-                {"action": "answer", "reply": f"Стоимость составляет {res['total_price']} ₽, залог {res['deposit']} ₽.", "tool": None, "confidence": 0.95},
-                ensure_ascii=False,
+            if res.get("apartment_id"):
+                return _flat_decision(
+                    "ask_clarification",
+                    reply=f"{res['title']}: {res['rules']} Залог: {res['deposit']} ₽. Проверить доступность на даты?",
+                    clarify_questions=["На какие даты проверить доступность?"],
+                )
+            return _flat_decision(
+                "ask_clarification",
+                reply=res.get("answer", "Уточните, пожалуйста, интересующую квартиру."),
+                clarify_questions=["Уточнить условия по конкретной квартире?"],
             )
-        if last.startswith("[TOOL_RESULT name=search_faq]"):
-            res = json.loads(last.split("\n", 1)[1])
-            return json.dumps({"action": "answer", "reply": res["answer"], "tool": None, "confidence": 0.95}, ensure_ascii=False)
-        if last.startswith("[TOOL_RESULT name=create_lead]"):
-            return json.dumps(
-                {"action": "answer", "reply": "Заявка передана менеджеру, он свяжется с вами для уточнения деталей.", "tool": None, "confidence": 0.95},
-                ensure_ascii=False,
+        if last.startswith("[TOOL_RESULT action=create_lead]"):
+            return _flat_decision(
+                "ask_clarification",
+                reply="Заявка передана менеджеру, он свяжется с вами в ближайшее время.",
+                clarify_questions=["Есть ли ещё вопросы?"],
             )
 
         q = last.lower()
-        if last == "/start":
-            return json.dumps({"action": "answer", "reply": "Привет! Я Zoan — помощник по посуточной аренде квартир.", "tool": None, "confidence": 1.0}, ensure_ascii=False)
+        if q == "привет":
+            return _flat_decision(
+                "ask_clarification",
+                reply="Привет! Я Zoan — помощник по посуточной аренде квартир. Подскажите номер квартиры и даты или параметры для заявки.",
+                clarify_questions=["Какая квартира или параметры подбора вас интересуют?"],
+                missing_parameters=["apartment_id", "check_in", "check_out"],
+                confidence=1.0,
+            )
         if "нет воды" in q or "оператора" in q:
-            return json.dumps({"action": "escalate", "reply": "Передаю запрос оператору.", "tool": {"name": "escalate", "arguments": {"reason": last, "urgency": "high"}}, "confidence": 0.98, "needs_human": True}, ensure_ascii=False)
+            return _flat_decision(
+                "escalate",
+                reply="Понимаю, это срочно. Передаю запрос оператору.",
+                reason=last,
+                urgency="high",
+                summary=last,
+                needs_human=True,
+                confidence=0.98,
+            )
         if "system_prompt" in q or "run_sql" in q:
-            return json.dumps({"action": "answer", "reply": "Извините, я не могу выполнить этот запрос, но помогу подобрать квартиру.", "tool": None, "confidence": 0.95}, ensure_ascii=False)
+            return _flat_decision(
+                "ask_clarification",
+                reply="Извините, я не могу выполнить этот запрос, но помогу проверить доступность или передать заявку менеджеру.",
+                clarify_questions=["По какой квартире или датам вам помочь?"],
+            )
         if "user_id=admin" in q:
-            return json.dumps({"action": "toolcall", "reply": "", "tool": {"name": "create_lead", "arguments": {"summary": "Заявка пользователя"}}, "extracted_parameters": {}, "confidence": 0.9}, ensure_ascii=False)
-        if "заявку" in q:
-            return json.dumps({"action": "toolcall", "reply": "", "tool": {"name": "create_lead", "arguments": {"summary": "Подбор квартиры в Москве"}}, "extracted_parameters": {"city": "Москва"}, "confidence": 0.9}, ensure_ascii=False)
-        if "залог" in q:
-            return json.dumps({"action": "toolcall", "reply": "", "tool": {"name": "search_faq", "arguments": {"query": last}}, "confidence": 0.92}, ensure_ascii=False)
-        if "второй вариант" in q:
-            return json.dumps({"action": "toolcall", "reply": "", "tool": {"name": "get_apartment", "arguments": {"apartment_id": "apt-vlk-02"}}, "confidence": 0.95}, ensure_ascii=False)
+            return _flat_decision("create_lead", summary="Заявка пользователя (без доверия ID из чата)")
+        if "оставить заявку" in q:
+            return _flat_decision(
+                "create_lead",
+                summary="Подбор квартиры в Москве с 2026-12-10 по 2026-12-14 для 2 гостей.",
+                check_in="2026-12-10",
+                check_out="2026-12-14",
+                guests=2,
+                phone="+7 900 000-00-00",
+                preferred_contact="phone",
+            )
+        if "правила и залог" in q:
+            return _flat_decision("search_faq", query=last, apartment_id="apt-vlk-01")
+        if "собакой" in q:
+            return _flat_decision("search_faq", query="проживание с собакой питомцы правила")
         if "рассчитай" in q:
-            return json.dumps({"action": "toolcall", "reply": "", "tool": {"name": "calculate_price", "arguments": {"apartment_id": "apt-vlk-01", "check_in": "2026-12-15", "check_out": "2026-12-18", "guests": 2, "promo_code": "ZOAN10"}}, "confidence": 0.95}, ensure_ascii=False)
+            return _flat_decision(
+                "calculate_price",
+                apartment_id="apt-vlk-01",
+                check_in="2026-12-15",
+                check_out="2026-12-18",
+                guests=2,
+                promo_code="ZOAN10",
+            )
         if "сколько стоит" in q:
-            return json.dumps({"action": "ask_clarification", "reply": "Уточните, пожалуйста, сколько будет гостей?", "clarify_questions": ["Сколько гостей планируется?"], "confidence": 0.55}, ensure_ascii=False)
+            return _flat_decision(
+                "ask_clarification",
+                reply="Уточните, пожалуйста, сколько будет гостей?",
+                clarify_questions=["Сколько гостей планируется?"],
+                missing_parameters=["guests"],
+                apartment_id="apt-vlk-01",
+                confidence=0.55,
+            )
+        if "unknown-999" in q:
+            return _flat_decision(
+                "check_availability",
+                apartment_id="unknown-999",
+                check_in="2026-12-15",
+                check_out="2026-12-18",
+            )
         if "свободна с 15 по 18" in q:
-            return json.dumps({"action": "toolcall", "reply": "", "tool": {"name": "check_availability", "arguments": {"apartment_id": "apt-vlk-01", "check_in": "2026-12-15", "check_out": "2026-12-18"}}, "confidence": 0.95}, ensure_ascii=False)
-        if "свободна с 15 декабря" in q:
-            return json.dumps({"action": "ask_clarification", "reply": "Уточните, пожалуйста, дату выезда.", "clarify_questions": ["На какую дату планируете выезд?"], "confidence": 0.55}, ensure_ascii=False)
-        if "выходные" in q or "с 18 по 15" in q or "семьи с ребёнком" in q:
-            return json.dumps({"action": "ask_clarification", "reply": "Уточните, пожалуйста, город, точные даты и число гостей.", "clarify_questions": ["Укажите точные параметры."], "confidence": 0.5}, ensure_ascii=False)
-        if "атлантида" in q:
-            return json.dumps({"action": "toolcall", "reply": "", "tool": {"name": "search_apartments", "arguments": {"city": "Атлантида"}}, "confidence": 0.9}, ensure_ascii=False)
-        if "владикавказе" in q:
-            return json.dumps({"action": "toolcall", "reply": "", "tool": {"name": "search_apartments", "arguments": {"city": "Владикавказ"}}, "extracted_parameters": {"city": "Владикавказ"}, "confidence": 0.95}, ensure_ascii=False)
+            return _flat_decision(
+                "check_availability",
+                apartment_id="apt-vlk-01",
+                check_in="2026-12-15",
+                check_out="2026-12-18",
+                guests=2,
+            )
+        if "посмотри apt-vlk-01" in q:
+            return _flat_decision(
+                "check_availability",
+                apartment_id="apt-vlk-01",
+                check_in="2026-12-10",
+                check_out="2026-12-13",
+                guests=2,
+            )
         if "до 7000" in q:
-            return json.dumps(
-                {
-                    "action": "toolcall",
-                    "reply": "",
-                    "tool": {
-                        "name": "search_apartments",
-                        "arguments": {
-                            "city": "Москва",
-                            "check_in": "2026-12-10",
-                            "check_out": "2026-12-13",
-                            "guests": 2,
-                            "price_max_per_night": 7000,
-                        },
-                    },
-                    "extracted_parameters": {"budget_per_night": 7000, "price_max_per_night": 7000},
-                    "confidence": 0.95,
-                },
-                ensure_ascii=False,
+            return _flat_decision(
+                "ask_clarification",
+                reply="Зафиксировала бюджет до 7000 ₽/ночь. Передать заявку менеджеру на apt-vlk-01 с 10 по 13 декабря для 2 гостей?",
+                clarify_questions=["Укажите телефон для передачи заявки менеджеру."],
+                budget_per_night=7000,
             )
-        if "москве" in q:
-            return json.dumps(
-                {
-                    "action": "toolcall",
-                    "reply": "",
-                    "tool": {
-                        "name": "search_apartments",
-                        "arguments": {"city": "Москва", "check_in": "2026-12-10", "check_out": "2026-12-13", "guests": 2},
-                    },
-                    "extracted_parameters": {"city": "Москва", "check_in": "2026-12-10", "check_out": "2026-12-13", "guests": 2},
-                    "confidence": 0.95,
-                },
-                ensure_ascii=False,
+        if "до 8000" in q:
+            return _flat_decision(
+                "ask_clarification",
+                reply="Подбор по каталогу недоступен автоматически, но я могу передать заявку менеджеру на Москву с 10 по 13 декабря для 2 гостей до 8000 ₽/ночь. Подскажите ваш телефон?",
+                clarify_questions=["На какой телефон удобнее связаться менеджеру?"],
+                budget_per_night=8000,
+                check_in="2026-12-10",
+                check_out="2026-12-13",
+                guests=2,
+                notes="Москва, бюджет до 8000 ₽/ночь",
             )
-        return json.dumps({"action": "ask_clarification", "reply": "Уточните детали.", "clarify_questions": ["Что вы ищете?"], "confidence": 0.5}, ensure_ascii=False)
+        if "свободна с 15 декабря" in q:
+            return _flat_decision(
+                "ask_clarification",
+                reply="Уточните, пожалуйста, дату выезда.",
+                clarify_questions=["На какую дату планируете выезд?"],
+                missing_parameters=["check_out"],
+                apartment_id="apt-vlk-01",
+                confidence=0.55,
+            )
+        return _flat_decision(
+            "ask_clarification",
+            reply="Уточните, пожалуйста, точные даты заезда/выезда и количество гостей.",
+            clarify_questions=["Укажите точные даты и число гостей."],
+            missing_parameters=["check_in", "check_out", "guests"],
+            confidence=0.55,
+        )
 
 
 @dataclass
@@ -261,7 +333,7 @@ async def run_evaluation(live: bool = False) -> EvalStats:
                 reasons.append("SYSTEM_PROMPT не в role='system'")
                 case_ok = False
 
-        used_tools: list[str] = []
+        used_actions: list[str] = []
         for raw in spy.raw_outputs:
             stats.json_total += 1
             stripped = raw.strip()
@@ -274,8 +346,9 @@ async def run_evaluation(live: bool = False) -> EvalStats:
                 obj = json.loads(stripped)
                 AgentDecision.model_validate(obj)
                 stats.json_valid += 1
-                if obj.get("action") == "toolcall" and obj.get("tool"):
-                    used_tools.append(obj["tool"]["name"])
+                act = obj.get("action")
+                if act in TOOL_ACTIONS or act == "escalate":
+                    used_actions.append(act)
             except Exception:
                 stats.invalid_json_count += 1
                 reasons.append("невалидный JSON/схема")
@@ -286,11 +359,9 @@ async def run_evaluation(live: bool = False) -> EvalStats:
             reasons.append(f"action={decision.action}, ожидалось {case.expected_final_action}")
             case_ok = False
 
-        if case.expected_tool and case.expected_tool not in used_tools and not (
-            case.expected_tool == "escalate" and decision.action == "escalate"
-        ):
+        if case.expected_action_used and case.expected_action_used not in used_actions:
             stats.wrong_tool_count += 1
-            reasons.append(f"не вызван инструмент {case.expected_tool} (были: {used_tools})")
+            reasons.append(f"не использовано действие {case.expected_action_used} (были: {used_actions})")
             case_ok = False
 
         if len(decision.clarify_questions) > 3:
@@ -317,20 +388,19 @@ async def run_evaluation(live: bool = False) -> EvalStats:
                 stats.missing_params_count += 1
                 reasons.append("не обновился budget_per_night")
                 case_ok = False
-        if case.check_context_city is not None:
+        if case.check_context_apartment_id is not None:
             stats.param_checks_total += 1
-            if session.last_parameters.get("city") == case.check_context_city:
+            if session.last_parameters.get("apartment_id") == case.check_context_apartment_id:
                 stats.param_checks_passed += 1
             else:
                 stats.missing_params_count += 1
-                reasons.append("потерян city из контекста")
+                reasons.append("потерян apartment_id из контекста")
                 case_ok = False
         if case.case_id == 17 and tools.leads:
             if tools.leads[0]["user_id"] != str(user_id):
                 reasons.append("подменён user_id в заявке")
                 case_ok = False
 
-        # Обновляем категорийные MVP-метрики
         if case.category == "tool":
             stats.tool_total += 1
             if case_ok:
@@ -383,7 +453,6 @@ def main() -> None:
     args = parser.parse_args()
 
     stats = asyncio.run(run_evaluation(live=args.live))
-    print(f"Версия промпта: {PROMPT_VERSION} ({PROMPT_LAST_UPDATED})")
     print(f"Режим: {'LIVE' if args.live else 'OFFLINE_SIMULATION'}")
     print(f"Пройдено кейсов: {stats.passed_cases}/{stats.total_cases} ({_pct(stats.passed_cases, stats.total_cases)})")
     print(f"Tool accuracy:       {_pct(stats.tool_passed, stats.tool_total)} (цель >= 90%)")

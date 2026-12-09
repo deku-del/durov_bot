@@ -1,24 +1,20 @@
-# Zoan — Telegram-бот для посуточной аренды квартир
+# Zoan — диалоговый ассистент посуточной аренды квартир
 
-Диалоговый ассистент на базе LLM и Python (`aiogram` v3 + `pydantic`), который подбирает квартиры, проверяет доступность, рассчитывает стоимость, отвечает по FAQ, собирает заявки менеджеру и передаёт сложные/срочные обращения оператору.
-
-## Почему здесь не только промпт, но и бэкенд
-
-Сам по себе системный промпт задаёт логику диалога, но без Python-слоя невозможно гарантировать строгий JSON-контракт, валидацию аргументов и безопасное выполнение инструментов. Бэкенд проверяет каждое решение модели через Pydantic, изолирует ошибки и позволяет протестировать все сценарии автоматически.
+Диалоговый ассистент на Python (`pydantic` v2 + `openai` + `aiogram` v3), адаптированный под плоский контракт `AgentDecision` и 6 действий из раздела 5.8 `Project Structure.md`:
+`check_availability`, `calculate_price`, `search_faq`, `create_lead`, `ask_clarification`, `escalate`.
 
 ## Структура проекта
 
-- `storage.py` — абстракции репозиториев (`ApartmentRepository`, `FaqRepository`, `LeadRepository`, `EscalationRepository`, `SessionStore`) и встроенная реализация `SqliteStorage` для лёгкого перехода на любую БД.
-- `prompt.py` — системный промпт Zoan (`SYSTEM_PROMPT`) и спецификация архитектуры (`BOT_SPEC_PROMPT`).
-- `agent_contracts.md` — единый контракт `AgentDecision`, `ToolResult` и whitelist инструментов для интеграции с внешним FastAPI-контуром.
-- `golden_scenarios.json` — 20 эталонных сценариев (`answer`, `ask_clarification`, `toolcall`, `escalate`, `safety`).
-- `eval_20_cases.py` — прогон 20 golden-сценариев и расчёт MVP-метрик.
-- `test_report.md` — журнал версий промпта (`PROMPT_VERSION`) и результатов тестирования.
-- `schemas.py` — строгая Pydantic-валидация ответов LLM (`ZoanDecision`) и аргументов 7 разрешённых инструментов.
-- `tools.py` — реализация инструментов (`search_apartments`, `get_apartment`, `check_availability`, `calculate_price`, `search_faq`, `create_lead`, `escalate`) с демо-каталогом и сохранением заявок/эскалаций в `data/*.jsonl`.
-- `bot_engine.py` — движок `ZoanEngine` (история диалога, цикл `toolcall`, retry при битом JSON).
-- `main.py` — точка входа Telegram-бота (`/start`, `/reset`, обработка сообщений).
-- `test_engine.py` — юнит-тесты схем, инструментов и многоходовых сценариев.
+- `prompt.py` — системный промпт `SYSTEM_PROMPT` под плоский `AgentDecision` (без привязки к каналу).
+- `schemas.py` — строгая Pydantic-схема `AgentDecision` (`extra="forbid"`, `missing_parameters`, проверка дат).
+- `tools.py` — белый список доверенных действий (`check_availability`, `calculate_price`, `search_faq`, `create_lead`, `escalate`).
+- `storage.py` — интерфейсы репозиториев (`ApartmentRepository`, `FaqRepository`, `LeadRepository`, `EscalationRepository`, `SessionStore`) и встроенная реализация `SqliteStorage`.
+- `bot_engine.py` — оркестратор `ZoanEngine` (история, контекст `[ТЕКУЩИЕ ПАРАМЕТРЫ ДИАЛОГА]`, `[TOOL_RESULT action=...]`, порог `confidence < 0.65`, дедупликация действий).
+- `main.py` — Telegram-транспорт на `aiogram` v3.
+- `agent_contracts.md` — единый контракт `AgentDecision` и `ToolResult` для FastAPI-оркестратора.
+- `golden_scenarios.json` и `eval_20_cases.py` — прогон 20 golden-сценариев и расчёт MVP-метрик.
+- `test_engine.py` — юнит- и интеграционные тесты.
+- `test_report.md` — отчёт по прогонам и результатам тестирования.
 
 ## Быстрый старт
 
@@ -34,7 +30,6 @@
    OPENAI_BASE_URL=https://api.openai.com/v1
    OPENAI_MODEL=gpt-4o-mini
    USER_TIMEZONE=Europe/Moscow
-   # Опционально: путь к PostgreSQL-базе (например, data/zoan.db)
    DATABASE_PATH=
    ```
 
@@ -47,4 +42,5 @@
 
 ```bash
 python -m unittest test_engine.py -v
+python eval_20_cases.py
 ```

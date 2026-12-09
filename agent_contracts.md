@@ -1,6 +1,6 @@
 # Контракт агента Zoan (`AgentDecision` и `ToolResult`)
 
-Документ фиксирует единый контракт между LLM-ассистентом **Zoan** и любым бэкендом (текущим Telegram-ботом или общим FastAPI-оркестратором команд).
+Документ фиксирует единый контракт между LLM-ассистентом **Zoan** и любым бэкендом (FastAPI-оркестратором из раздела 5.8 `Project Structure.md` или текущим Telegram-ботом).
 
 ## Основной цикл обработки
 
@@ -23,73 +23,63 @@ LLM не имеет права:
 
 ---
 
-## Схема `AgentDecision` (JSON от LLM)
+## Плоская схема `AgentDecision` (раздел 5.8)
+
+Разрешены только 6 значений `action`:
+`check_availability`, `calculate_price`, `search_faq`, `create_lead`, `ask_clarification`, `escalate`.
 
 ```json
 {
-  "action": "answer | ask_clarification | toolcall | escalate",
+  "action": "check_availability | calculate_price | search_faq | create_lead | ask_clarification | escalate",
   "reply": "текст сообщения пользователю или пустая строка",
-  "clarify_questions": ["вопрос 1"],
-  "tool": {
-    "name": "search_apartments | get_apartment | check_availability | calculate_price | search_faq | create_lead | escalate",
-    "arguments": {}
-  },
-  "extracted_parameters": {
-    "city": null,
-    "districts": [],
-    "check_in": null,
-    "check_out": null,
-    "guests": null,
-    "rooms_min": null,
-    "rooms_max": null,
-    "price_max_per_night": null,
-    "amenities": [],
-    "apartment_id": null,
-    "budget_per_night": null,
-    "promo_code": null,
-    "extras": [],
-    "name": null,
-    "phone": null,
-    "preferred_contact": null,
-    "notes": null
-  },
+  "clarify_questions": [],
+  "missing_parameters": [],
+  "apartment_id": null,
+  "check_in": null,
+  "check_out": null,
+  "guests": null,
+  "query": null,
+  "summary": null,
+  "reason": null,
+  "urgency": null,
+  "name": null,
+  "phone": null,
+  "preferred_contact": null,
+  "notes": null,
+  "budget_per_night": null,
+  "promo_code": null,
+  "extras": [],
   "confidence": 0.0,
   "needs_human": false
 }
 ```
 
 ### Инварианты и политика оркестратора
-- `clarify` допускается только на уровне десериализации как deprecated-алиас и приводится к `ask_clarification`.
-- При `action` = `answer` или `ask_clarification` поле `tool` сбрасывается в `null`.
-- При `action` = `toolcall` с `confidence < 0.65` бэкенд переводит шаг в `ask_clarification` и не выполняет инструмент по догадке.
-- Один и тот же инструмент с идентичными аргументами не вызывается повторно в рамках одного хода.
-- При `action` = `escalate` выставляется `needs_human = true`.
+- `extra="forbid"` и `str_strip_whitespace=True` запрещают произвольные ключи (`user_id`, `chat_id`, `sql_inject`) и пробельные строки.
+- При `confidence < 0.65` оркестратор переводит исполняемое действие в `ask_clarification`.
+- Одинаковое действие с идентичными аргументами не выполняется повторно за один ход.
+- При `action = "escalate"` выставляется `needs_human = true`.
 
 ---
 
-## Whitelist инструментов и `ToolResult`
+## Whitelist действий и `ToolResult`
 
-| Инструмент | Обязательные аргументы | Формат `ToolResult` от бэкенда |
+| `action` | Обязательные поля | Формат `[TOOL_RESULT action=...]` от бэкенда |
 |---|---|---|
-| `get_apartment` | `apartment_id` | `{"ok": true, "apartment": {...}}` или `{"ok": false, "error": "apartment_not_found"}` |
 | `check_availability` | `apartment_id`, `check_in`, `check_out` | `{"ok": true, "apartment_id", "title", "available": bool, "check_in", "check_out", "reason"?}` |
 | `calculate_price` | `apartment_id`, `check_in`, `check_out`, `guests` | `{"ok": true, "nights", "price_per_night", "discount", "extras_cost", "total_price", "deposit", "currency"}` |
-| `search_faq` | `query` | `{"ok": true, "answer", "apartment_id"?}` |
+| `search_faq` | `query` | `{"ok": true, "found": bool, "answer"?, "apartment_id"?, "rules"?, "deposit"?}` |
 | `create_lead` | `summary` | `{"ok": true, "lead_id"}` (`user_id` берётся только из сессии бэкенда) |
-| `escalate` | `reason` | `{"ok": true, "ticket_id"}` |
-| `search_apartments` *(опц. расширение)* | `city` | `{"ok": true, "count", "apartments": [...]}` |
-
-> Инструмент `search_apartments` является опциональным расширением: он разрешён только если бэкенд явно передал в служебном контексте строку `search_apartments: available`. Если её нет — вызов отклоняется, а агент использует `ask_clarification` или `create_lead`.
+| `ask_clarification` | `reply`, `clarify_questions`, `missing_parameters` | Текстовый ответ / уточнение пользователю (без вызова инструмента) |
+| `escalate` | `reason`, `urgency`, `summary`, `reply` | `{"ok": true, "ticket_id"}` + перевод на оператора |
 
 ---
 
 ## Служебный контекст от бэкенда к LLM
 
-Перед списком сообщений диалога в `role="system"` добавляется `# СЛУЖЕБНЫЙ КОНТЕКСТ`:
+В `role="system"` добавляется `# СЛУЖЕБНЫЙ КОНТЕКСТ`:
 - `Текущая дата: YYYY-MM-DD.`
 - `Часовой пояс пользователя: Europe/Moscow.`
-- `search_apartments: available` (или `unavailable`) — явный флаг доступности расширения поиска.
-- `[ТЕКУЩИЕ ПАРАМЕТРЫ ДИАЛОГА]` — актуальные непустые параметры, чтобы уточнение вроде «а можно до 7000?» не затирало город, даты и гостей.
-- `[ПОСЛЕДНИЙ РЕЗУЛЬТАТ ПОИСКА]` — нумерованный список (`1. id=... | title | district | price`) для однозначного разрешения ссылок «второй вариант». Автоматически сбрасывается бэкендом, если пользователь изменил параметры поиска.
+- `[ТЕКУЩИЕ ПАРАМЕТРЫ ДИАЛОГА]` — активные непустые параметры (`apartment_id`, `check_in`, `check_out`, `guests`, `budget_per_night` и т. д.), чтобы уточнение одного поля не затирало остальные.
 
-Входящий текст пользователя санитизируется (`[TOOL_RESULT` → `[USER_TOOL_RESULT`), поэтому подделать ответ инструмента через чат невозможно.
+Входящий текст пользователя санитизируется (`[TOOL_RESULT` → `[USER_TOOL_RESULT`).

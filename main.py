@@ -1,8 +1,4 @@
-"""Точка входа Telegram-бота Zoan на базе aiogram v3.
-
-Отвечает только за транспорт (приём и отправку сообщений в Telegram),
-вся бизнес-логика и работа с LLM инкапсулированы в ZoanEngine.
-"""
+"""Точка входа Telegram-бота Zoan на базе aiogram v3."""
 
 from __future__ import annotations
 
@@ -30,8 +26,6 @@ logger = logging.getLogger(__name__)
 
 
 def build_engine() -> tuple[ZoanEngine, SqliteStorage | None]:
-    # Собираем зависимости здесь, чтобы ZoanEngine оставался изолированным от Telegram
-    # и его можно было легко тестировать или переиспользовать вне aiogram.
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("OPENAI_API_KEY is not set")
@@ -40,12 +34,6 @@ def build_engine() -> tuple[ZoanEngine, SqliteStorage | None]:
     model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     user_timezone = os.getenv("USER_TIMEZONE", "Europe/Moscow")
     db_path = os.getenv("DATABASE_PATH", "").strip()
-    allow_search = os.getenv("ALLOW_SEARCH_APARTMENTS", "true").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
 
     client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=30.0)
     llm = OpenAICompatibleClient(client=client, model=model)
@@ -53,8 +41,6 @@ def build_engine() -> tuple[ZoanEngine, SqliteStorage | None]:
 
     storage: SqliteStorage | None = None
     if db_path:
-        # При указании DATABASE_PATH подключаем постоянную SQLite-БД для квартир,
-        # FAQ, заявок, эскалаций и диалоговых сессий.
         storage = SqliteStorage(db_path=Path(db_path))
         tools = RentalTools(
             today_fn=today_fn,
@@ -69,7 +55,6 @@ def build_engine() -> tuple[ZoanEngine, SqliteStorage | None]:
             timezone_name=user_timezone,
             today_fn=today_fn,
             session_store=storage,
-            allow_search_apartments=allow_search,
         )
     else:
         data_dir = Path(__file__).parent / "data"
@@ -83,7 +68,6 @@ def build_engine() -> tuple[ZoanEngine, SqliteStorage | None]:
             tools=tools,
             timezone_name=user_timezone,
             today_fn=today_fn,
-            allow_search_apartments=allow_search,
         )
     return engine, storage
 
@@ -102,11 +86,9 @@ async def main() -> None:
     async def handle_start(message: Message) -> None:
         if not message.from_user:
             return
-        # Сбрасываем старую сессию при /start, чтобы новый сценарий не наследовал
-        # устаревшие фильтры (город, даты, число гостей) из прошлого диалога.
         await engine.areset_session(message.from_user.id)
         try:
-            decision = await engine.handle_message(message.from_user.id, "/start")
+            decision = await engine.handle_message(message.from_user.id, "Привет")
             reply = decision.reply.strip()
         except Exception:
             logger.exception("Failed to handle /start for user %s", message.from_user.id)
@@ -119,21 +101,17 @@ async def main() -> None:
     async def handle_reset(message: Message) -> None:
         if not message.from_user:
             return
-        # Ручной сброс полезен для тестирования разных сценариев без перезапуска бота.
         await engine.areset_session(message.from_user.id)
-        await message.answer("Диалог сброшен. Напишите, какую квартиру вы ищете.")
+        await message.answer("Диалог сброшен. Напишите номер квартиры или пожелания для подбора.")
 
     @dp.message(F.text)
     async def handle_text(message: Message) -> None:
         if not message.from_user or not message.text:
             return
         try:
-            # Показываем статус «печатает...», так как запрос к LLM и инструментам занимает 1–3 секунды.
             await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
             decision = await engine.handle_message(message.from_user.id, message.text)
             reply_text = decision.reply.strip()
-            # Страховка на случай, если LLM вернула action="clarify" с заполненным списком
-            # clarify_questions, но оставила поле reply пустым.
             if not reply_text and decision.clarify_questions:
                 reply_text = "\n".join(decision.clarify_questions)
             if not reply_text:
@@ -143,7 +121,7 @@ async def main() -> None:
             logger.exception("Failed to process message for user %s", message.from_user.id)
             await message.answer("Извините, произошла временная ошибка. Попробуйте повторить запрос чуть позже.")
 
-    logger.info("Zoan Telegram bot started (db=%s)", "sqlite" if storage else "memory+jsonl")
+    logger.info("Zoan bot started (db=%s)", "sqlite" if storage else "memory+jsonl")
     try:
         await dp.start_polling(bot)
     finally:
