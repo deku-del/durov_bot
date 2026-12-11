@@ -301,6 +301,14 @@ class ZoanEngine:
                 last_user_text = msg["content"]
                 break
 
+        for msg in reversed(session.messages):
+            if msg["role"] == "assistant":
+                try:
+                    context["last_assistant_decision"] = json.loads(msg["content"])
+                except ValueError:
+                    pass
+                break
+
         try:
             return self._mock_agent.decide(last_user_text, context)
         except Exception as exc:

@@ -80,7 +80,7 @@ class MockAgent:
             )
 
         # 3. Срочные проблемы и запрос оператора / подтверждения бронирования.
-        if re.search(r"\b(оператор\w*|менеджер\w*|нет воды|протечк\w*|подтвердите бронирование|подтверди бронь)\b", q):
+        if re.search(r"\b(оператор\w*|менеджер\w*|нет воды|протечек\w*|подтвердите бронирование|подтверди бронь)\b", q):
             return AgentDecision(
                 action="escalate",
                 reply="Передаю ваш запрос оператору — он свяжется с вами в ближайшее время.",
@@ -131,13 +131,60 @@ class MockAgent:
             )
 
         # 7. Проверка доступности и расчёт цены (при наличии apt-XX и дат).
-        apt_id = self._extract_apartment_id(q) or last_params.get("apartment_id")
+        last_assistant = ctx.get("last_assistant_decision") or {}
+        last_missing = list(last_assistant.get("missing_parameters") or [])
+        last_reply = str(last_assistant.get("reply") or "").lower()
+
+        # Если прошлый вопрос был про количество гостей, одиночное число трактуем как гостей, а не номер квартиры.
+        if last_missing == ["guests"]:
+            apt_id = last_params.get("apartment_id")
+        else:
+            apt_id = self._extract_apartment_id(q) or last_params.get("apartment_id")
+
         dates = self._extract_dates_hint(q, last_params)
-        guests = self._extract_guests(q) or last_params.get("guests")
+        guests = self._extract_guests(q, expect_guests=(last_missing == ["guests"])) or last_params.get("guests")
         asks_price = self._asks_price(q)
         asks_availability = self._asks_availability(q)
 
-        if asks_price:
+        # Короткое подтверждение ("да", "давай", "конечно") на прошлый вопрос ассистента.
+        is_yes = bool(re.fullmatch(r"(да|давай|давайте|конечно|ага|угу|ок|окей|хочу|можно)[!.]*", q))
+        if is_yes:
+            if "рассчитать полную стоимость" in last_reply and apt_id and dates:
+                if not guests:
+                    return AgentDecision(
+                        action="ask_clarification",
+                        reply="Уточните, пожалуйста, сколько будет гостей?",
+                        clarify_questions=["Сколько гостей планируется?"],
+                        missing_parameters=["guests"],
+                        apartment_id=apt_id,
+                        check_in=dates[0],
+                        check_out=dates[1],
+                        confidence=0.8,
+                    )
+                return AgentDecision(
+                    action="calculate_price",
+                    apartment_id=apt_id,
+                    check_in=dates[0],
+                    check_out=dates[1],
+                    guests=int(guests),
+                    confidence=0.95,
+                )
+            if "оставить заявку менеджеру" in last_reply:
+                return AgentDecision(
+                    action="create_lead",
+                    summary=(
+                        f"Заявка по {apt_id or 'подбору'}: "
+                        f"{dates[0].isoformat() if dates else '?'} — {dates[1].isoformat() if dates else '?'}, "
+                        f"гостей: {guests or '?'}"
+                    ),
+                    apartment_id=apt_id,
+                    check_in=dates[0] if dates else None,
+                    check_out=dates[1] if dates else None,
+                    guests=int(guests) if guests else None,
+                    confidence=0.92,
+                )
+
+        if asks_price or (last_missing == ["guests"] and apt_id and dates and guests):
             if not apt_id or not dates:
                 missing = []
                 if not apt_id:
@@ -193,23 +240,84 @@ class MockAgent:
                 confidence=0.95,
             )
 
-        # 8. Если не хватает данных — уточняем.
+        # 8. Если не хватает данных — уточняем только то, что ещё неизвестно, сохраняя город/квартиру/даты.
+        city = self._extract_city(q) or self._city_from_notes(last_params.get("notes"))
+        notes_val = f"Город: {city}" if city else last_params.get("notes")
+
+        if city and dates and not apt_id:
+            if guests:
+                return AgentDecision(
+                    action="create_lead",
+                    summary=f"Подбор квартиры: город {city}, с {dates[0].isoformat()} по {dates[1].isoformat()}, гостей: {guests}",
+                    check_in=dates[0],
+                    check_out=dates[1],
+                    guests=guests,
+                    notes=notes_val,
+                    confidence=0.9,
+                )
+            return AgentDecision(
+                action="ask_clarification",
+                reply=f"Город {city} и даты с {dates[0].isoformat()} по {dates[1].isoformat()} записал. Подскажите, сколько будет гостей, чтобы передать заявку менеджеру?",
+                clarify_questions=["Сколько будет гостей?"],
+                missing_parameters=["guests"],
+                check_in=dates[0],
+                check_out=dates[1],
+                notes=notes_val,
+                confidence=0.55,
+            )
+
         missing: list[str] = []
         if not apt_id:
             missing.append("apartment_id")
         if not dates:
             missing.extend(["check_in", "check_out"])
+
+        if apt_id and not dates:
+            reply = f"Зафиксировал квартиру {apt_id}. Подскажите, пожалуйста, точные даты заезда и выезда (например: с 10 по 14 июня)."
+            clarify = ["На какие даты заезда и выезда проверить квартиру?"]
+        elif dates and not apt_id:
+            reply = (
+                f"Даты с {dates[0].isoformat()} по {dates[1].isoformat()} записал. "
+                "Подскажите, в каком городе ищете жильё (для заявки менеджеру) или номер конкретной квартиры (apt-01, apt-02, apt-03)?"
+            )
+            clarify = ["В каком городе ищете квартиру или какой её номер?"]
+        elif city and not dates:
+            reply = f"Город {city} записал. Подскажите, пожалуйста, даты заезда и выезда и количество гостей (например: с 10 по 14 июня для 2 гостей)."
+            clarify = ["На какие даты и для скольких гостей ищете квартиру?"]
+        else:
+            reply = (
+                "С радостью помогу! Подскажите, пожалуйста, город, даты заезда и выезда и количество гостей "
+                "(например: Москва, с 10 по 14 июня, 2 гостя).\n"
+                "Если хотите проверить конкретный вариант — напишите его номер (apt-01, apt-02 или apt-03) и даты."
+            )
+            clarify = ["Какой город, даты и количество гостей вас интересуют?"]
+
         return AgentDecision(
             action="ask_clarification",
-            reply="Подскажите, пожалуйста, номер квартиры и точные даты заезда и выезда.",
-            clarify_questions=["Какую квартиру и на какие даты хотите проверить?"],
+            reply=reply,
+            clarify_questions=clarify,
             missing_parameters=missing,
+            apartment_id=apt_id,
+            check_in=dates[0] if dates else None,
+            check_out=dates[1] if dates else None,
+            guests=guests,
+            notes=notes_val,
             confidence=0.55,
         )
 
     @staticmethod
     def _reply_from_tool_result(action_name: str, data: dict[str, Any]) -> AgentDecision:
         if not data.get("ok"):
+            if data.get("error") == "apartment_not_found":
+                return AgentDecision(
+                    action="ask_clarification",
+                    reply=(
+                        "Квартира с таким номером не найдена. Доступны варианты: apt-01 (Москва), apt-02 (Москва) и apt-03 (Санкт-Петербург). "
+                        "Напишите нужный номер или укажите город — я передам заявку менеджеру."
+                    ),
+                    clarify_questions=["Выберите apt-01, apt-02, apt-03 или укажите город для заявки."],
+                    confidence=0.85,
+                )
             return AgentDecision(
                 action="ask_clarification",
                 reply="Не удалось получить данные по указанным параметрам. Проверьте номер квартиры и даты.",
@@ -234,10 +342,15 @@ class MockAgent:
 
         if action_name == "calculate_price":
             nights_label = format_nights(int(data.get("nights") or 0))
+            date_prefix = (
+                f"Квартира {data.get('apartment_id')} доступна с {data.get('check_in')} по {data.get('check_out')}. "
+                if data.get("check_in") and data.get("check_out")
+                else f"Квартира {data.get('apartment_id')} доступна. "
+            )
             return AgentDecision(
                 action="ask_clarification",
                 reply=(
-                    f"Квартира {data.get('apartment_id')} доступна с {data.get('check_in')} по {data.get('check_out')}. "
+                    f"{date_prefix}"
                     f"Стоимость проживания ({nights_label}): {data.get('total_price')} ₽. "
                     f"Залог: {data.get('deposit')} ₽ (отдельно). Оставить заявку менеджеру?"
                 ),
@@ -287,25 +400,167 @@ class MockAgent:
         return bool(re.search(r"\b(свободн\w*|доступн\w*|занят\w*)\b", text))
 
     @staticmethod
+    def _extract_city(text: str) -> str | None:
+        cities = {
+            "москв": "Москва",
+            "санкт-петербург": "Санкт-Петербург",
+            "петербург": "Санкт-Петербург",
+            "питер": "Санкт-Петербург",
+            "сочи": "Сочи",
+            "казан": "Казань",
+            "владикавказ": "Владикавказ",
+            "екатеринбург": "Екатеринбург",
+            "новосибирск": "Новосибирск",
+            "краснодар": "Краснодар",
+        }
+        for stem, title in cities.items():
+            if stem in text:
+                return title
+        m = re.search(r"\bв\s+([а-яё\-]{3,25})\b", text)
+        if m:
+            candidate = m.group(1)
+            if candidate not in ("квартире", "квартиру", "центре", "июне", "июле", "марте", "мае", "апреле"):
+                return candidate.capitalize()
+        return None
+
+    @staticmethod
+    def _city_from_notes(notes: Any) -> str | None:
+        if not isinstance(notes, str):
+            return None
+        m = re.search(r"Город:\s*(.+)", notes)
+        return m.group(1).strip() if m else None
+
+    @staticmethod
     def _extract_apartment_id(text: str) -> str | None:
         match = re.search(r"\b(?:apt|async)-[a-z0-9\-]+\b", text)
-        return match.group(0) if match else None
+        if match:
+            return match.group(0)
+
+        num_match = re.search(
+            r"\b(?:apt\s*|кварт\w*\s*(?:номер|№)?\s*|номер\s+кварт\w*\s*|вариант\s*)([1-9]\d*|один|перв\w*|два|втор\w*|три|трет\w*)\b",
+            text,
+        )
+        if not num_match:
+            num_match = re.match(r"^\s*([1-9]\d*|один|два|три)(?:\s*[,.;:]|\s+с\b|\s*$)", text)
+        if num_match:
+            word_to_num = {
+                "один": 1,
+                "перв": 1,
+                "два": 2,
+                "втор": 2,
+                "три": 3,
+                "трет": 3,
+            }
+            raw_val = num_match.group(1)
+            if raw_val.isdigit():
+                idx = int(raw_val)
+            else:
+                idx = next((v for k, v in word_to_num.items() if raw_val.startswith(k)), 0)
+            if 1 <= idx <= 99:
+                return f"apt-{idx:02d}"
+        return None
 
     @staticmethod
-    def _extract_guests(text: str) -> int | None:
-        if "двоих" in text or "для 2" in text or "2 гост" in text:
+    def _extract_guests(text: str, expect_guests: bool = False) -> int | None:
+        if "двоих" in text or "для 2" in text or "на 2" in text:
             return 2
         match = re.search(r"\b(\d+)\s*гост", text)
-        return int(match.group(1)) if match else None
+        if match:
+            return int(match.group(1))
+        word_nums = {
+            "один": 1,
+            "одного": 1,
+            "два": 2,
+            "двое": 2,
+            "три": 3,
+            "трое": 3,
+            "троих": 3,
+            "четыре": 4,
+            "четверо": 4,
+            "четверых": 4,
+            "пять": 5,
+            "пятеро": 5,
+            "шесть": 6,
+            "семь": 7,
+            "восемь": 8,
+        }
+        w_match = re.search(rf"\b({'|'.join(word_nums.keys())})\s*(?:гост|чел)?\b", text)
+        if w_match and ("гост" in text or "чел" in text or expect_guests):
+            return word_nums[w_match.group(1)]
+        if expect_guests:
+            bare = re.fullmatch(r"\s*(\d+)\s*", text)
+            if bare:
+                return int(bare.group(1))
+        # Число в конце после запятой при указании дат, например: "владикавказ, с 14 по 26 май, 4".
+        trailing = re.search(r",\s*(\d+)\s*$", text)
+        if trailing and not re.search(r"\b(?:apt|async|кварт|номер)\b", text):
+            return int(trailing.group(1))
+        return None
 
-    @staticmethod
-    def _extract_dates_hint(text: str, last_params: dict[str, Any]) -> tuple[date, date] | None:
+    def _extract_dates_hint(self, text: str, last_params: dict[str, Any]) -> tuple[date, date] | None:
         iso_dates = re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
         if len(iso_dates) >= 2:
             d1, d2 = date.fromisoformat(iso_dates[0]), date.fromisoformat(iso_dates[1])
             return (d1, d2) if d2 > d1 else None
-        if "10 по 14 июня" in text:
-            return (date(2027, 6, 10), date(2027, 6, 14))
+
+        months = {
+            "январ": 1,
+            "феврал": 2,
+            "март": 3,
+            "апрел": 4,
+            "ма": 5,
+            "июн": 6,
+            "июл": 7,
+            "август": 8,
+            "сентябр": 9,
+            "октябр": 10,
+            "ноябр": 11,
+            "декабр": 12,
+        }
+        month_pattern = "|".join(months.keys())
+        today = self._today_fn() if self._today_fn else date.today()
+
+        # Вариант: "с 12 марта по 17 марта [2027]" или "с 12марта до 14 марта".
+        m_full = re.search(
+            rf"(?:с\s*)?(\d{{1,2}})\s*({month_pattern})[а-я]*\s*(?:по|до|-|—)\s*(\d{{1,2}})\s*({month_pattern})[а-я]*(?:\s*(20\d{{2}}))?",
+            text,
+        )
+        if m_full:
+            d_in, m_in_str, d_out, m_out_str, year_str = m_full.groups()
+            m_in = months[m_in_str]
+            m_out = months[m_out_str]
+            year = int(year_str) if year_str else today.year
+            try:
+                dt_in = date(year, m_in, int(d_in))
+                dt_out = date(year if m_out >= m_in else year + 1, m_out, int(d_out))
+                if not year_str and dt_in < today:
+                    dt_in = date(year + 1, m_in, int(d_in))
+                    dt_out = date(year + 1 if m_out >= m_in else year + 2, m_out, int(d_out))
+                if dt_out > dt_in:
+                    return (dt_in, dt_out)
+            except ValueError:
+                return None
+
+        # Вариант: "с 10 по 14 июня [2027]".
+        m_same = re.search(
+            rf"(?:с\s*)?(\d{{1,2}})\s*(?:по|до|-|—)\s*(\d{{1,2}})\s*({month_pattern})[а-я]*(?:\s*(20\d{{2}}))?",
+            text,
+        )
+        if m_same:
+            d_in, d_out, m_str, year_str = m_same.groups()
+            month_num = months[m_str]
+            year = int(year_str) if year_str else today.year
+            try:
+                dt_in = date(year, month_num, int(d_in))
+                dt_out = date(year, month_num, int(d_out))
+                if not year_str and dt_in < today:
+                    dt_in = date(year + 1, month_num, int(d_in))
+                    dt_out = date(year + 1, month_num, int(d_out))
+                if dt_out > dt_in:
+                    return (dt_in, dt_out)
+            except ValueError:
+                return None
+
         if last_params.get("check_in") and last_params.get("check_out"):
             d1 = date.fromisoformat(str(last_params["check_in"]))
             d2 = date.fromisoformat(str(last_params["check_out"]))
