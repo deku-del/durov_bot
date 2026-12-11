@@ -1,21 +1,27 @@
-"""Точка входа Telegram-бота Zoan на базе aiogram v3."""
+# filename: main.py
+"""Точка входа Telegram-бота с нативным Google Gemini SDK (и опциональным PostgreSQL)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
-from pathlib import Path
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, types
 from aiogram.enums import ChatAction
-from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+from aiogram.filters import Command
 from dotenv import load_dotenv
-from openai import AsyncOpenAI
 
-from bot_engine import OpenAICompatibleClient, ZoanEngine, current_date_in_timezone
-from storage import SqliteStorage
+from bot_engine import ZoanEngine, current_date_in_timezone
+from llm_clients import GeminiClient, LLMClientProtocol, MockLLMClient
+from storage import (
+    InMemoryApartmentRepository,
+    InMemoryFaqRepository,
+    InMemoryRecordRepository,
+    InMemorySessionStore,
+    PostgresStorage,
+    create_postgres_storage,
+)
 from tools import RentalTools
 
 logging.basicConfig(
@@ -25,108 +31,131 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def build_engine() -> tuple[ZoanEngine, SqliteStorage | None]:
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY is not set")
-
-    base_url = os.getenv("OPENAI_BASE_URL") or None
-    model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-    user_timezone = os.getenv("USER_TIMEZONE", "Europe/Moscow")
-    db_path = os.getenv("DATABASE_PATH", "").strip()
-
-    client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=30.0)
-    llm = OpenAICompatibleClient(client=client, model=model)
-    today_fn = lambda: current_date_in_timezone(user_timezone)
-
-    storage: SqliteStorage | None = None
-    if db_path:
-        storage = SqliteStorage(db_path=Path(db_path))
-        tools = RentalTools(
-            today_fn=today_fn,
-            apartments_repo=storage,
-            faq_repo=storage,
-            leads_repo=storage,
-            escalations_repo=storage,
-        )
-        engine = ZoanEngine(
-            llm=llm,
-            tools=tools,
-            timezone_name=user_timezone,
-            today_fn=today_fn,
-            session_store=storage,
-        )
-    else:
-        data_dir = Path(__file__).parent / "data"
-        tools = RentalTools(
-            leads_log=data_dir / "leads.jsonl",
-            escalations_log=data_dir / "escalations.jsonl",
-            today_fn=today_fn,
-        )
-        engine = ZoanEngine(
-            llm=llm,
-            tools=tools,
-            timezone_name=user_timezone,
-            today_fn=today_fn,
-        )
-    return engine, storage
-
-
 async def main() -> None:
     load_dotenv()
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
-    if not token:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN is not set")
 
-    engine, storage = build_engine()
-    bot = Bot(token=token)
+    telegram_token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not telegram_token:
+        raise ValueError("TELEGRAM_BOT_TOKEN не задан в .env")
+
+    use_mock_agent = os.getenv("USE_MOCK_AGENT", "false").strip().lower() == "true"
+    use_postgres = os.getenv("USE_POSTGRES", "false").strip().lower() == "true"
+    user_timezone = os.getenv("USER_TIMEZONE", "Europe/Moscow")
+    today_fn = lambda: current_date_in_timezone(user_timezone)
+
+    storage: PostgresStorage | None = None
+    if use_postgres:
+        postgres_dsn = (
+            f"postgresql://{os.getenv('POSTGRES_USER', 'postgres')}:"
+            f"{os.getenv('POSTGRES_PASSWORD', 'postgres')}@"
+            f"{os.getenv('POSTGRES_HOST', 'localhost')}:"
+            f"{os.getenv('POSTGRES_PORT', '5432')}/"
+            f"{os.getenv('POSTGRES_DB', 'durov_bot')}"
+        )
+        logger.info("Инициализация PostgreSQL...")
+        (
+            apartments_repo,
+            faq_repo,
+            leads_repo,
+            escalations_repo,
+            session_store,
+            storage,
+        ) = await create_postgres_storage(postgres_dsn)
+    else:
+        logger.info("Запуск без БД (in-memory режим)")
+        apartments_repo = InMemoryApartmentRepository()
+        faq_repo = InMemoryFaqRepository()
+        leads_repo = InMemoryRecordRepository()
+        escalations_repo = InMemoryRecordRepository()
+        session_store = InMemorySessionStore()
+
+    tools = RentalTools(
+        apartments_repo=apartments_repo,
+        faq_repo=faq_repo,
+        leads_repo=leads_repo,
+        escalations_repo=escalations_repo,
+        today_fn=today_fn,
+    )
+
+    if use_mock_agent:
+        logger.info("Запуск в режиме MockAgent (без внешней LLM)")
+        llm_client: LLMClientProtocol = MockLLMClient()
+    else:
+        gemini_key = os.getenv("GEMINI_API_KEY", "")
+        if not gemini_key or gemini_key == "your_gemini_api_key_here":
+            raise ValueError(
+                "GEMINI_API_KEY не задан в .env! "
+                "Получите ключ на https://aistudio.google.com/app/apikey "
+                "или установите USE_MOCK_AGENT=true для работы без LLM."
+            )
+        model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        logger.info("Запуск с нативным Google Gemini API (%s)", model_name)
+        llm_client = GeminiClient(api_key=gemini_key, model=model_name)
+
+    engine = ZoanEngine(
+        llm=llm_client,
+        tools=tools,
+        timezone_name=user_timezone,
+        today_fn=today_fn,
+        session_store=session_store,
+        use_mock_agent=use_mock_agent,
+        fast_tool_reply=True,
+    )
+
+    bot = Bot(token=telegram_token)
     dp = Dispatcher()
 
-    @dp.message(CommandStart())
-    async def handle_start(message: Message) -> None:
+    @dp.message(Command("start"))
+    async def cmd_start(message: types.Message) -> None:
         if not message.from_user:
             return
-        await engine.areset_session(message.from_user.id)
-        try:
-            decision = await engine.handle_message(message.from_user.id, "Привет")
-            reply = decision.reply.strip()
-        except Exception:
-            logger.exception("Failed to handle /start for user %s", message.from_user.id)
-            reply = ""
+        await engine.areset_session(str(message.from_user.id))
         await message.answer(
-            reply or "Привет! Я Zoan — помощник по посуточной аренде квартир."
+            "Привет! Я Zoan — помощник по посуточной аренде квартир. 🏠\n\n"
+            "Могу помочь:\n"
+            "• проверить доступность конкретной квартиры на нужные даты;\n"
+            "• рассчитать стоимость проживания;\n"
+            "• рассказать о правилах заселения, залоге и условиях аренды;\n"
+            "• передать заявку менеджеру или соединить с оператором.\n\n"
+            "Примеры запросов:\n"
+            "• «Свободна ли apt-02 с 10 по 14 июня для 2 гостей?»\n"
+            "• «Рассчитайте стоимость apt-01 с 15 по 18 июля на двоих»\n"
+            "• «Ищу квартиру в Москве с 10 по 13 июня для 2 гостей, бюджет до 8 000 ₽ за ночь»\n\n"
+            "Напишите, что вас интересует, — с радостью помогу!"
         )
 
     @dp.message(Command("reset"))
-    async def handle_reset(message: Message) -> None:
+    async def cmd_reset(message: types.Message) -> None:
         if not message.from_user:
             return
-        await engine.areset_session(message.from_user.id)
-        await message.answer("Диалог сброшен. Напишите номер квартиры или пожелания для подбора.")
+        await engine.areset_session(str(message.from_user.id))
+        await message.answer(
+            "Сессия сброшена. Напишите, что вас интересует!\n\n"
+            "Например: «Свободна ли apt-02 с 10 по 14 июня для 2 гостей?» или "
+            "«Ищу квартиру в Москве с 10 по 13 июня на двоих, до 8 000 ₽ за ночь»."
+        )
 
     @dp.message(F.text)
-    async def handle_text(message: Message) -> None:
+    async def handle_message(message: types.Message) -> None:
         if not message.from_user or not message.text:
             return
+        await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
         try:
-            await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
-            decision = await engine.handle_message(message.from_user.id, message.text)
+            decision = await engine.handle_message(str(message.from_user.id), message.text)
             reply_text = decision.reply.strip()
             if not reply_text and decision.clarify_questions:
                 reply_text = "\n".join(decision.clarify_questions)
-            if not reply_text:
-                reply_text = "Уточните, пожалуйста, ваш запрос."
-            await message.answer(reply_text)
+            await message.answer(reply_text or "Уточните, пожалуйста, ваш запрос.")
         except Exception:
-            logger.exception("Failed to process message for user %s", message.from_user.id)
-            await message.answer("Извините, произошла временная ошибка. Попробуйте повторить запрос чуть позже.")
+            logger.exception("Ошибка обработки сообщения")
+            await message.answer("Произошла ошибка. Попробуйте позже или напишите /reset")
 
-    logger.info("Zoan bot started (db=%s)", "sqlite" if storage else "memory+jsonl")
+    logger.info("Бот запущен")
     try:
         await dp.start_polling(bot)
     finally:
         if storage is not None:
-            storage.close()
+            await storage.close()
 
 
 if __name__ == "__main__":

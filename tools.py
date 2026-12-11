@@ -1,29 +1,21 @@
-"""Реализация разрешённых действий (whitelist) для ассистента Zoan.
-
-Поддерживает плоский контракт AgentDecision из раздела 5.8 Project Structure.md:
-check_availability, calculate_price, search_faq, create_lead, escalate.
-"""
+# filename: tools.py
+"""Доверенные инструменты для работы с квартирами, FAQ, заявками и эскалациями."""
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
-from pathlib import Path
+from datetime import date
 from typing import Any, Callable
-from uuid import uuid4
 
 from schemas import AgentDecision
 from storage import (
-    DEFAULT_APARTMENTS,
-    FAQ_ENTRIES,
-    Apartment,
     ApartmentRepository,
     EscalationRepository,
     FaqRepository,
     InMemoryApartmentRepository,
     InMemoryFaqRepository,
-    JsonlRecordRepository,
+    InMemoryRecordRepository,
     LeadRepository,
     maybe_await,
 )
@@ -33,260 +25,196 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class RentalTools:
-    apartments: tuple[Apartment, ...] = DEFAULT_APARTMENTS
-    leads_log: Path | None = None
-    escalations_log: Path | None = None
-    today_fn: Callable[[], date] | None = None
+    """Доверенные инструменты оркестратора (работают с PostgreSQL и in-memory репозиториями)."""
+
     apartments_repo: ApartmentRepository | None = None
     faq_repo: FaqRepository | None = None
     leads_repo: LeadRepository | None = None
     escalations_repo: EscalationRepository | None = None
+    today_fn: Callable[[], date] | None = None
     leads: list[dict[str, Any]] = field(default_factory=list)
     escalations: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.apartments_repo is None:
-            self.apartments_repo = InMemoryApartmentRepository(self.apartments)
+            self.apartments_repo = InMemoryApartmentRepository()
         if self.faq_repo is None:
-            self.faq_repo = InMemoryFaqRepository(FAQ_ENTRIES)
+            self.faq_repo = InMemoryFaqRepository()
         if self.leads_repo is None:
-            self.leads_repo = JsonlRecordRepository(log_path=self.leads_log, records=self.leads)
+            self.leads_repo = InMemoryRecordRepository(records=self.leads)
         if self.escalations_repo is None:
-            self.escalations_repo = JsonlRecordRepository(
-                log_path=self.escalations_log, records=self.escalations
+            self.escalations_repo = InMemoryRecordRepository(records=self.escalations)
+
+    async def aexecute(self, decision: AgentDecision, user_id: int | str | None = None) -> dict[str, Any]:
+        """Выполняет разрешённое действие из whitelist и возвращает ToolResult."""
+        validated = AgentDecision.model_validate(decision.model_dump())
+
+        if validated.action == "check_availability":
+            assert validated.apartment_id and validated.check_in and validated.check_out
+            return await self._check_availability(
+                validated.apartment_id, validated.check_in, validated.check_out, validated.guests
             )
+        if validated.action == "calculate_price":
+            assert validated.apartment_id and validated.check_in and validated.check_out and validated.guests
+            return await self._calculate_price(
+                validated.apartment_id,
+                validated.check_in,
+                validated.check_out,
+                validated.guests,
+                validated.promo_code,
+                validated.extras,
+            )
+        if validated.action == "search_faq":
+            assert validated.query
+            return await self._search_faq(validated.query, validated.apartment_id)
+        if validated.action == "create_lead":
+            return await self._create_lead(validated, user_id)
+        if validated.action == "escalate":
+            return await self._escalate(validated, user_id)
 
-    def execute(self, decision: AgentDecision, user_id: int | str) -> dict[str, Any]:
-        """Синхронная точка входа (whitelist разрешённых действий)."""
-        validated = AgentDecision.model_validate(decision.model_dump())
-        handlers = {
-            "check_availability": self._check_availability_sync,
-            "calculate_price": self._calculate_price_sync,
-            "search_faq": self._search_faq_sync,
-            "create_lead": lambda d: self._create_lead_sync(d, user_id),
-            "escalate": lambda d: self._escalate_sync(d, user_id),
-        }
-        handler = handlers.get(validated.action)
-        if handler is None:
-            raise ValueError(f"Action '{validated.action}' is not executable")
-        return handler(validated)
+        return {"ok": False, "error": "unknown_action"}
 
-    async def aexecute(self, decision: AgentDecision, user_id: int | str) -> dict[str, Any]:
-        """Асинхронная точка входа для ZoanEngine (поддерживает и sync, и async БД)."""
-        validated = AgentDecision.model_validate(decision.model_dump())
-        handlers = {
-            "check_availability": self._check_availability_async,
-            "calculate_price": self._calculate_price_async,
-            "search_faq": self._search_faq_async,
-            "create_lead": lambda d: self._create_lead_async(d, user_id),
-            "escalate": lambda d: self._escalate_async(d, user_id),
-        }
-        handler = handlers.get(validated.action)
-        if handler is None:
-            raise ValueError(f"Action '{validated.action}' is not executable")
-        return await handler(validated)
-
-    # --- Синхронные обработчики ---
-
-    def _check_availability_sync(self, decision: AgentDecision) -> dict[str, Any]:
-        assert decision.apartment_id and decision.check_in and decision.check_out
-        if self.today_fn and decision.check_in < self.today_fn():
+    async def _check_availability(
+        self, apartment_id: str, check_in: date, check_out: date, guests: int | None
+    ) -> dict[str, Any]:
+        if self.today_fn and check_in < self.today_fn():
             return {"ok": False, "error": "check_in_in_the_past"}
+
         assert self.apartments_repo is not None
-        apt = self.apartments_repo.get_apartment(decision.apartment_id)
-        if apt is not None and not isinstance(apt, Apartment):
-            raise TypeError("Sync execute() cannot be used with async repository")
-        return self._evaluate_availability(decision, apt)
-
-    def _calculate_price_sync(self, decision: AgentDecision) -> dict[str, Any]:
-        assert decision.apartment_id and decision.check_in and decision.check_out and decision.guests
-        if self.today_fn and decision.check_in < self.today_fn():
-            return {"ok": False, "error": "check_in_in_the_past"}
-        assert self.apartments_repo is not None
-        apt = self.apartments_repo.get_apartment(decision.apartment_id)
-        if apt is not None and not isinstance(apt, Apartment):
-            raise TypeError("Sync execute() cannot be used with async repository")
-        return self._evaluate_price(decision, apt)
-
-    def _search_faq_sync(self, decision: AgentDecision) -> dict[str, Any]:
-        assert decision.query
-        apt: Apartment | None = None
-        if decision.apartment_id:
-            assert self.apartments_repo is not None
-            res = self.apartments_repo.get_apartment(decision.apartment_id)
-            if res is not None and not isinstance(res, Apartment):
-                raise TypeError("Sync execute() cannot be used with async repository")
-            apt = res
-        assert self.faq_repo is not None
-        faq_answer = self.faq_repo.find_answer(decision.query)
-        assert faq_answer is None or isinstance(faq_answer, str)
-        return self._format_faq_result(decision, apt, faq_answer)
-
-    def _create_lead_sync(self, decision: AgentDecision, user_id: int | str) -> dict[str, Any]:
-        record = self._build_lead_record(decision, user_id)
-        assert self.leads_repo is not None
-        self.leads_repo.save_lead(record)
-        logger.info("Created lead %s for user %s", record["lead_id"], user_id)
-        return {"ok": True, "lead_id": record["lead_id"]}
-
-    def _escalate_sync(self, decision: AgentDecision, user_id: int | str) -> dict[str, Any]:
-        record = self._build_escalation_record(decision, user_id)
-        assert self.escalations_repo is not None
-        self.escalations_repo.save_escalation(record)
-        logger.warning("Escalation %s for user %s: %s", record["ticket_id"], user_id, decision.reason)
-        return {"ok": True, "ticket_id": record["ticket_id"]}
-
-    # --- Асинхронные обработчики ---
-
-    async def _check_availability_async(self, decision: AgentDecision) -> dict[str, Any]:
-        assert decision.apartment_id and decision.check_in and decision.check_out
-        if self.today_fn and decision.check_in < self.today_fn():
-            return {"ok": False, "error": "check_in_in_the_past"}
-        assert self.apartments_repo is not None
-        apt = await maybe_await(self.apartments_repo.get_apartment(decision.apartment_id))
-        return self._evaluate_availability(decision, apt)
-
-    async def _calculate_price_async(self, decision: AgentDecision) -> dict[str, Any]:
-        assert decision.apartment_id and decision.check_in and decision.check_out and decision.guests
-        if self.today_fn and decision.check_in < self.today_fn():
-            return {"ok": False, "error": "check_in_in_the_past"}
-        assert self.apartments_repo is not None
-        apt = await maybe_await(self.apartments_repo.get_apartment(decision.apartment_id))
-        return self._evaluate_price(decision, apt)
-
-    async def _search_faq_async(self, decision: AgentDecision) -> dict[str, Any]:
-        assert decision.query
-        apt: Apartment | None = None
-        if decision.apartment_id:
-            assert self.apartments_repo is not None
-            apt = await maybe_await(self.apartments_repo.get_apartment(decision.apartment_id))
-        assert self.faq_repo is not None
-        faq_answer = await maybe_await(self.faq_repo.find_answer(decision.query))
-        return self._format_faq_result(decision, apt, faq_answer)
-
-    async def _create_lead_async(self, decision: AgentDecision, user_id: int | str) -> dict[str, Any]:
-        record = self._build_lead_record(decision, user_id)
-        assert self.leads_repo is not None
-        await maybe_await(self.leads_repo.save_lead(record))
-        logger.info("Created lead %s for user %s", record["lead_id"], user_id)
-        return {"ok": True, "lead_id": record["lead_id"]}
-
-    async def _escalate_async(self, decision: AgentDecision, user_id: int | str) -> dict[str, Any]:
-        record = self._build_escalation_record(decision, user_id)
-        assert self.escalations_repo is not None
-        await maybe_await(self.escalations_repo.save_escalation(record))
-        logger.warning("Escalation %s for user %s: %s", record["ticket_id"], user_id, decision.reason)
-        return {"ok": True, "ticket_id": record["ticket_id"]}
-
-    # --- Чистая бизнес-логика ---
-
-    @staticmethod
-    def _evaluate_availability(decision: AgentDecision, apt: Apartment | None) -> dict[str, Any]:
-        assert decision.check_in and decision.check_out
-        if not apt:
+        apartment = await maybe_await(self.apartments_repo.get_by_id(apartment_id))
+        if not apartment:
             return {"ok": False, "error": "apartment_not_found"}
-        if decision.guests and decision.guests > apt.max_guests:
+
+        if guests and guests > apartment["max_guests"]:
             return {
                 "ok": True,
-                "apartment_id": apt.id,
-                "title": apt.title,
+                "apartment_id": apartment["id"],
+                "title": apartment["title"],
                 "available": False,
-                "reason": f"Максимум гостей для этой квартиры: {apt.max_guests}",
+                "reason": f"Максимум гостей для этой квартиры: {apartment['max_guests']}",
             }
-        available = apt.is_available(decision.check_in, decision.check_out)
+
+        available = await maybe_await(
+            self.apartments_repo.is_available(apartment["id"], check_in, check_out)
+        )
         return {
             "ok": True,
-            "apartment_id": apt.id,
-            "title": apt.title,
+            "apartment_id": apartment["id"],
+            "title": apartment["title"],
             "available": available,
-            "check_in": decision.check_in.isoformat(),
-            "check_out": decision.check_out.isoformat(),
+            "check_in": check_in.isoformat(),
+            "check_out": check_out.isoformat(),
         }
 
-    @staticmethod
-    def _evaluate_price(decision: AgentDecision, apt: Apartment | None) -> dict[str, Any]:
-        assert decision.check_in and decision.check_out and decision.guests
-        if not apt:
+    async def _calculate_price(
+        self,
+        apartment_id: str,
+        check_in: date,
+        check_out: date,
+        guests: int,
+        promo_code: str | None = None,
+        extras: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if self.today_fn and check_in < self.today_fn():
+            return {"ok": False, "error": "check_in_in_the_past"}
+
+        assert self.apartments_repo is not None
+        apartment = await maybe_await(self.apartments_repo.get_by_id(apartment_id))
+        if not apartment:
             return {"ok": False, "error": "apartment_not_found"}
-        if decision.guests > apt.max_guests:
-            return {"ok": False, "error": f"too_many_guests (max {apt.max_guests})"}
-        if not apt.is_available(decision.check_in, decision.check_out):
+
+        if guests > apartment["max_guests"]:
+            return {"ok": False, "error": f"too_many_guests (max {apartment['max_guests']})"}
+
+        available = await maybe_await(
+            self.apartments_repo.is_available(apartment["id"], check_in, check_out)
+        )
+        if not available:
             return {"ok": False, "error": "apartment_unavailable_for_dates"}
 
-        nights = (decision.check_out - decision.check_in).days
-        base_total = nights * apt.price_per_night
+        nights = (check_out - check_in).days
+        if nights <= 0:
+            return {"ok": False, "error": "invalid_dates"}
+
+        price_per_night = apartment["price_per_night"]
+        cleaning_fee = apartment.get("cleaning_fee", 0)
+        deposit = apartment.get("deposit", 0)
+        base_total = price_per_night * nights
+
         discount = 0
-        if decision.promo_code and decision.promo_code.strip().upper() == "ZOAN10":
+        if promo_code and promo_code.strip().upper() == "ZOAN10":
             discount = int(base_total * 0.1)
 
-        valid_extras = [e.strip() for e in decision.extras if e.strip()]
+        valid_extras = [e.strip() for e in (extras or []) if e.strip()]
         extras_cost = 1000 * len(valid_extras)
-        total = base_total - discount + extras_cost
+        total_price = base_total - discount + cleaning_fee + extras_cost
 
         return {
             "ok": True,
-            "apartment_id": apt.id,
-            "title": apt.title,
+            "apartment_id": apartment["id"],
+            "title": apartment["title"],
             "nights": nights,
-            "price_per_night": apt.price_per_night,
+            "price_per_night": price_per_night,
+            "cleaning_fee": cleaning_fee,
             "discount": discount,
             "extras_cost": extras_cost,
-            "total_price": total,
-            "deposit": apt.deposit,
+            "total_price": total_price,
+            "deposit": deposit,
             "currency": "RUB",
         }
 
-    @staticmethod
-    def _format_faq_result(
-        decision: AgentDecision, apt: Apartment | None, faq_answer: str | None
-    ) -> dict[str, Any]:
-        if decision.apartment_id and not apt:
-            return {"ok": False, "error": "apartment_not_found"}
+    async def _search_faq(self, query: str, apartment_id: str | None) -> dict[str, Any]:
+        apt: dict[str, Any] | None = None
+        if apartment_id:
+            assert self.apartments_repo is not None
+            apt = await maybe_await(self.apartments_repo.get_by_id(apartment_id))
+            if not apt:
+                return {"ok": False, "error": "apartment_not_found"}
+
+        assert self.faq_repo is not None
+        faq_row = await maybe_await(self.faq_repo.search(query, apartment_id))
         if apt is not None:
             return {
                 "ok": True,
                 "found": True,
-                "apartment_id": apt.id,
-                "title": apt.title,
-                "deposit": apt.deposit,
-                "max_guests": apt.max_guests,
-                "rules": apt.rules,
-                "answer": faq_answer or apt.rules,
+                "apartment_id": apt["id"],
+                "title": apt["title"],
+                "deposit": apt.get("deposit", 0),
+                "max_guests": apt["max_guests"],
+                "rules": apt.get("description") or "",
+                "answer": faq_row["answer"] if faq_row else (apt.get("description") or ""),
             }
-        if faq_answer:
-            return {"ok": True, "found": True, "answer": faq_answer}
-        return {
-            "ok": True,
-            "found": False,
-            "message": "Точного ответа по этому вопросу в FAQ нет.",
-        }
+        if faq_row:
+            return {"ok": True, "found": True, "answer": faq_row["answer"]}
+        return {"ok": True, "found": False, "message": "Ответ по данному вопросу не найден в FAQ."}
 
-    @staticmethod
-    def _build_lead_record(decision: AgentDecision, user_id: int | str) -> dict[str, Any]:
-        # user_id берётся строго из сессии канала, а не от LLM.
-        return {
-            "lead_id": f"lead-{uuid4().hex[:8]}",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "user_id": str(user_id),
+    async def _create_lead(self, decision: AgentDecision, user_id: int | str | None) -> dict[str, Any]:
+        lead_data = {
+            "user_id": str(user_id) if user_id is not None else "unknown",
             "summary": decision.summary,
             "name": decision.name,
             "phone": decision.phone,
             "preferred_contact": decision.preferred_contact,
             "apartment_id": decision.apartment_id,
-            "check_in": decision.check_in.isoformat() if decision.check_in else None,
-            "check_out": decision.check_out.isoformat() if decision.check_out else None,
+            "check_in": decision.check_in,
+            "check_out": decision.check_out,
             "guests": decision.guests,
             "budget_per_night": decision.budget_per_night,
             "notes": decision.notes,
         }
+        assert self.leads_repo is not None
+        lead_id = await maybe_await(self.leads_repo.create(lead_data))
+        logger.info("Создана заявка %s для пользователя %s", lead_id, user_id)
+        return {"ok": True, "lead_id": lead_id}
 
-    @staticmethod
-    def _build_escalation_record(decision: AgentDecision, user_id: int | str) -> dict[str, Any]:
-        return {
-            "ticket_id": f"esc-{uuid4().hex[:8]}",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "user_id": str(user_id),
+    async def _escalate(self, decision: AgentDecision, user_id: int | str | None) -> dict[str, Any]:
+        esc_data = {
+            "user_id": str(user_id) if user_id is not None else "unknown",
             "reason": decision.reason,
-            "urgency": decision.urgency,
+            "urgency": decision.urgency or "normal",
             "summary": decision.summary,
         }
+        assert self.escalations_repo is not None
+        ticket_id = await maybe_await(self.escalations_repo.create(esc_data))
+        logger.warning("Эскалация %s для пользователя %s: %s", ticket_id, user_id, decision.reason)
+        return {"ok": True, "ticket_id": ticket_id}

@@ -1,19 +1,19 @@
-"""Слой хранения данных и абстракции репозиториев для Zoan.
-
-Позволяет без изменения ZoanEngine и RentalTools заменить хранение в памяти/JSONL
-на SQLite, PostgreSQL, Redis или внешний API: все протоколы поддерживают как
-синхронные, так и асинхронные (async def) реализации.
-"""
+# filename: storage.py
+"""Слой хранения данных: in-memory (без БД) и PostgreSQL (asyncpg)."""
 
 from __future__ import annotations
 
 import inspect
 import json
-import sqlite3
+import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
-from pathlib import Path
+from datetime import date
 from typing import Any, Awaitable, Protocol, TypeVar
+from uuid import uuid4
+
+import asyncpg
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -25,213 +25,153 @@ async def maybe_await(value: T | Awaitable[T]) -> T:
     return value
 
 
-@dataclass(frozen=True)
-class Apartment:
-    id: str
-    title: str
-    city: str
-    district: str
-    rooms: int
-    max_guests: int
-    price_per_night: int
-    deposit: int
-    rating: float
-    amenities: tuple[str, ...]
-    rules: str
-    booked_ranges: tuple[tuple[date, date], ...] = ()
-
-    def is_available(self, check_in: date, check_out: date) -> bool:
-        # Полуоткрытые интервалы [check_in, check_out): выезд одного гостя и заезд
-        # следующего в один день (check_out == booked_start) не считаются пересечением.
-        return all(
-            check_out <= booked_start or check_in >= booked_end
-            for booked_start, booked_end in self.booked_ranges
-        )
-
-    def to_summary(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "title": self.title,
-            "city": self.city,
-            "district": self.district,
-            "rooms": self.rooms,
-            "max_guests": self.max_guests,
-            "price_per_night": self.price_per_night,
-            "rating": self.rating,
-            "amenities": list(self.amenities),
-        }
-
-    def to_details(self) -> dict[str, Any]:
-        data = self.to_summary()
-        data["deposit"] = self.deposit
-        data["rules"] = self.rules
-        return data
-
-
-DEFAULT_APARTMENTS: tuple[Apartment, ...] = (
-    Apartment(
-        id="apt-vlk-01",
-        title="Уютная 2-комнатная на проспекте Мира",
-        city="Владикавказ",
-        district="Центр",
-        rooms=2,
-        max_guests=4,
-        price_per_night=4200,
-        deposit=3000,
-        rating=4.9,
-        amenities=("Wi-Fi", "кухня", "кондиционер", "стиральная машина", "балкон"),
-        rules="Заезд с 14:00, выезд до 12:00. Без вечеринок и курения в квартире.",
-        booked_ranges=((date(2026, 12, 10), date(2026, 12, 13)),),
-    ),
-    Apartment(
-        id="apt-vlk-02",
-        title="Студия у набережной Терека",
-        city="Владикавказ",
-        district="Промышленный",
-        rooms=1,
-        max_guests=2,
-        price_per_night=3100,
-        deposit=2000,
-        rating=4.7,
-        amenities=("Wi-Fi", "кухня", "парковка", "лифт"),
-        rules="Заезд с 14:00, выезд до 12:00. Можно с небольшим питомцем по согласованию.",
-    ),
-    Apartment(
-        id="apt-msk-01",
-        title="Апартаменты на Тверской",
-        city="Москва",
-        district="Тверской",
-        rooms=2,
-        max_guests=4,
-        price_per_night=7800,
-        deposit=5000,
-        rating=4.8,
-        amenities=("Wi-Fi", "кухня", "кондиционер", "стиральная машина", "лифт"),
-        rules="Заезд с 15:00, выезд до 12:00. Тихие часы после 23:00.",
-        booked_ranges=((date(2026, 12, 20), date(2026, 12, 25)),),
-    ),
-    Apartment(
-        id="apt-msk-02",
-        title="Студия у метро Парк Культуры",
-        city="Москва",
-        district="Хамовники",
-        rooms=1,
-        max_guests=2,
-        price_per_night=6500,
-        deposit=4000,
-        rating=4.9,
-        amenities=("Wi-Fi", "кухня", "парковка", "кондиционер"),
-        rules="Заезд с 14:00, выезд до 12:00. Курение запрещено.",
-    ),
-    Apartment(
-        id="apt-spb-01",
-        title="Светлая квартира у Невского проспекта",
-        city="Санкт-Петербург",
-        district="Центральный",
-        rooms=2,
-        max_guests=3,
-        price_per_night=5900,
-        deposit=4000,
-        rating=4.85,
-        amenities=("Wi-Fi", "кухня", "стиральная машина"),
-        rules="Заезд с 14:00, выезд до 12:00. Без животных.",
-    ),
-)
-
-FAQ_ENTRIES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (
-        ("засел", "выезд", "время", "чек-ин", "чекаут"),
-        "Стандартное время заезда — с 14:00, выезда — до 12:00. Ранний заезд и поздний выезд возможны по согласованию с менеджером.",
-    ),
-    (
-        ("залог", "депозит", "возврат"),
-        "Залог зависит от квартиры (обычно от 2 000 до 5 000 ₽) и возвращается после выезда и проверки состояния жилья.",
-    ),
-    (
-        ("отмен", "перенос", "возврат средств"),
-        "Бесплатная отмена возможна не позднее чем за 3 суток до заезда. При более поздней отмене условия уточнит менеджер.",
-    ),
-    (
-        ("питом", "животн", "собак", "кошк"),
-        "Проживание с питомцами зависит от правил конкретной квартиры — уточните объект или оставьте заявку менеджеру.",
-    ),
-    (
-        ("оплат", "карт", "налич", "документ", "отчетн"),
-        "Оплата проходит через менеджера после подтверждения доступности. По запросу предоставляются отчётные документы.",
-    ),
-)
-
-
 class ApartmentRepository(Protocol):
-    def list_apartments(self) -> list[Apartment] | Awaitable[list[Apartment]]: ...
-
-    def get_apartment(self, apartment_id: str) -> Apartment | None | Awaitable[Apartment | None]: ...
+    def get_by_id(self, apartment_id: str) -> dict[str, Any] | None | Awaitable[dict[str, Any] | None]: ...
+    def get_all(self) -> list[dict[str, Any]] | Awaitable[list[dict[str, Any]]]: ...
+    def is_available(
+        self, apartment_id: str, check_in: date, check_out: date
+    ) -> bool | Awaitable[bool]: ...
 
 
 class FaqRepository(Protocol):
-    def find_answer(self, query: str) -> str | None | Awaitable[str | None]: ...
+    def search(
+        self, query: str, apartment_id: str | None = None
+    ) -> dict[str, Any] | None | Awaitable[dict[str, Any] | None]: ...
 
 
 class LeadRepository(Protocol):
-    def save_lead(self, record: dict[str, Any]) -> None | Awaitable[None]: ...
+    def create(self, lead: dict[str, Any]) -> str | Awaitable[str]: ...
 
 
 class EscalationRepository(Protocol):
-    def save_escalation(self, record: dict[str, Any]) -> None | Awaitable[None]: ...
+    def create(self, escalation: dict[str, Any]) -> str | Awaitable[str]: ...
 
 
 class SessionStore(Protocol):
     def get(self, user_id: int | str) -> dict[str, Any] | None | Awaitable[dict[str, Any] | None]: ...
-
-    def save(self, user_id: int | str, state: dict[str, Any]) -> None | Awaitable[None]: ...
-
+    def save(self, user_id: int | str, data: dict[str, Any]) -> None | Awaitable[None]: ...
     def delete(self, user_id: int | str) -> None | Awaitable[None]: ...
 
 
+DEFAULT_APARTMENTS_DATA: tuple[dict[str, Any], ...] = (
+    {
+        "id": "apt-01",
+        "title": "Уютная студия в центре",
+        "city": "Москва",
+        "district": "Центральный",
+        "rooms": 1,
+        "max_guests": 2,
+        "price_per_night": 3500,
+        "cleaning_fee": 500,
+        "deposit": 5000,
+        "rating": 4.8,
+        "amenities": ["wifi", "кухня", "кондиционер"],
+        "description": "Светлая студия рядом с метро. Заезд с 14:00, выезд до 12:00.",
+        "booked_ranges": ((date(2027, 7, 1), date(2027, 7, 5)),),
+    },
+    {
+        "id": "apt-02",
+        "title": "Просторная двушка",
+        "city": "Москва",
+        "district": "Арбат",
+        "rooms": 2,
+        "max_guests": 4,
+        "price_per_night": 5500,
+        "cleaning_fee": 800,
+        "deposit": 10000,
+        "rating": 4.9,
+        "amenities": ["wifi", "кухня", "стиральная машина", "парковка"],
+        "description": "Двухкомнатная квартира в историческом центре. Заезд с 14:00, выезд до 12:00.",
+        "booked_ranges": ((date(2027, 6, 10), date(2027, 6, 14)),),
+    },
+    {
+        "id": "apt-03",
+        "title": "Лофт с видом на город",
+        "city": "Санкт-Петербург",
+        "district": "Невский",
+        "rooms": 1,
+        "max_guests": 3,
+        "price_per_night": 4500,
+        "cleaning_fee": 600,
+        "deposit": 8000,
+        "rating": 4.7,
+        "amenities": ["wifi", "кухня", "лифт"],
+        "description": "Стильный лофт в центре Петербурга. Без вечеринок и курения.",
+        "booked_ranges": (),
+    },
+)
+
+DEFAULT_FAQ_DATA: tuple[dict[str, Any], ...] = (
+    {
+        "question": "Можно ли с животными?",
+        "answer": "Да, мы разрешаем проживание с небольшими домашними животными (до 10 кг). Дополнительная уборка: 1500 ₽.",
+        "apartment_id": None,
+        "keywords": ["животн", "собак", "кот", "питом"],
+    },
+    {
+        "question": "Какой залог?",
+        "answer": "Залог составляет от 5000 до 10000 ₽ в зависимости от квартиры. Возвращается при выезде, если нет повреждений.",
+        "apartment_id": None,
+        "keywords": ["залог", "депозит", "возврат"],
+    },
+    {
+        "question": "Во сколько заезд и выезд?",
+        "answer": "Заезд с 14:00, выезд до 12:00. Ранний заезд или поздний выезд обсуждаются индивидуально.",
+        "apartment_id": None,
+        "keywords": ["заезд", "выезд", "время", "checkout", "checkin"],
+    },
+    {
+        "question": "Можно ли курить?",
+        "answer": "Курение в квартирах запрещено. Штраф за нарушение: 5000 ₽.",
+        "apartment_id": None,
+        "keywords": ["курени", "курит", "сигарет", "штраф"],
+    },
+)
+
+
 class InMemoryApartmentRepository:
-    def __init__(self, apartments: tuple[Apartment, ...] = DEFAULT_APARTMENTS) -> None:
-        self._apartments = list(apartments)
+    def __init__(self, apartments: tuple[dict[str, Any], ...] = DEFAULT_APARTMENTS_DATA) -> None:
+        self._apartments = {a["id"].lower(): dict(a) for a in apartments}
 
-    def list_apartments(self) -> list[Apartment]:
-        return list(self._apartments)
+    def get_by_id(self, apartment_id: str) -> dict[str, Any] | None:
+        return self._apartments.get(apartment_id.strip().lower())
 
-    def get_apartment(self, apartment_id: str) -> Apartment | None:
-        target = apartment_id.strip().lower()
-        return next((a for a in self._apartments if a.id.lower() == target), None)
+    def get_all(self) -> list[dict[str, Any]]:
+        return sorted(self._apartments.values(), key=lambda a: a["rating"], reverse=True)
+
+    def is_available(self, apartment_id: str, check_in: date, check_out: date) -> bool:
+        apt = self.get_by_id(apartment_id)
+        if not apt:
+            return False
+        return all(
+            check_out <= start_d or check_in >= end_d
+            for start_d, end_d in apt.get("booked_ranges", ())
+        )
 
 
 class InMemoryFaqRepository:
-    def __init__(self, entries: tuple[tuple[tuple[str, ...], str], ...] = FAQ_ENTRIES) -> None:
-        self._entries = entries
+    def __init__(self, entries: tuple[dict[str, Any], ...] = DEFAULT_FAQ_DATA) -> None:
+        self._entries = list(entries)
 
-    def find_answer(self, query: str) -> str | None:
+    def search(self, query: str, apartment_id: str | None = None) -> dict[str, Any] | None:
         q = query.lower()
-        for keywords, answer in self._entries:
-            if any(kw in q for kw in keywords):
-                return answer
+        for row in self._entries:
+            if apartment_id and row.get("apartment_id") not in (None, apartment_id):
+                continue
+            keywords = row.get("keywords") or []
+            if any(kw in q for kw in keywords) or q in row["question"].lower() or q in row["answer"].lower():
+                return dict(row)
         return None
 
 
 @dataclass
-class JsonlRecordRepository:
-    """Хранит заявки или эскалации в памяти и опционально дописывает их в JSONL."""
-
-    log_path: Path | None = None
+class InMemoryRecordRepository:
     records: list[dict[str, Any]] = field(default_factory=list)
 
-    def save(self, record: dict[str, Any]) -> None:
-        self.records.append(record)
-        if self.log_path is None:
-            return
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-    def save_lead(self, record: dict[str, Any]) -> None:
-        self.save(record)
-
-    def save_escalation(self, record: dict[str, Any]) -> None:
-        self.save(record)
+    def create(self, record: dict[str, Any]) -> str:
+        rec_id = f"rec-{uuid4().hex[:8]}"
+        self.records.append({"id": rec_id, **record})
+        return rec_id
 
 
 class InMemorySessionStore:
@@ -241,210 +181,334 @@ class InMemorySessionStore:
     def get(self, user_id: int | str) -> dict[str, Any] | None:
         return self._data.get(str(user_id))
 
-    def save(self, user_id: int | str, state: dict[str, Any]) -> None:
-        self._data[str(user_id)] = state
+    def save(self, user_id: int | str, data: dict[str, Any]) -> None:
+        self._data[str(user_id)] = data
 
     def delete(self, user_id: int | str) -> None:
         self._data.pop(str(user_id), None)
 
 
-class SqliteStorage:
-    """Готовое локальное хранилище на базе встроенного sqlite3 (без внешних зависимостей).
+class PostgresStorage:
+    """PostgreSQL хранилище для диалогов, сообщений, сессий и доменных данных."""
 
-    Реализует все 5 интерфейсов (квартиры, FAQ, заявки, эскалации, сессии)
-    и может использоваться как готовая БД или референс для перехода на PostgreSQL.
-    """
+    def __init__(self, dsn: str) -> None:
+        self._dsn = dsn
+        self._pool: asyncpg.Pool | None = None
 
-    def __init__(self, db_path: Path | str, seed_defaults: bool = True) -> None:
-        self._db_path = Path(db_path)
-        if str(db_path) != ":memory:":
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-        if seed_defaults:
-            self._seed_defaults()
+    async def initialize(self) -> None:
+        self._pool = await asyncpg.create_pool(dsn=self._dsn)
+        await self._create_tables()
+        await self._seed_demo_data()
 
-    def close(self) -> None:
-        self._conn.close()
-
-    def _init_schema(self) -> None:
-        with self._conn:
-            self._conn.executescript(
+    async def _create_tables(self) -> None:
+        assert self._pool is not None
+        async with self._pool.acquire() as conn:
+            await conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS apartments (
-                    id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    city TEXT NOT NULL,
-                    district TEXT NOT NULL,
-                    rooms INTEGER NOT NULL,
-                    max_guests INTEGER NOT NULL,
-                    price_per_night INTEGER NOT NULL,
-                    deposit INTEGER NOT NULL,
-                    rating REAL NOT NULL,
-                    amenities_json TEXT NOT NULL,
-                    rules TEXT NOT NULL
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    user_id VARCHAR(255) NOT NULL,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
                 );
-                CREATE TABLE IF NOT EXISTS booked_ranges (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    apartment_id TEXT NOT NULL,
-                    check_in TEXT NOT NULL,
-                    check_out TEXT NOT NULL,
-                    FOREIGN KEY(apartment_id) REFERENCES apartments(id)
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    conversation_id UUID REFERENCES conversations(id) ON DELETE CASCADE,
+                    role VARCHAR(50) NOT NULL,
+                    content TEXT NOT NULL,
+                    external_message_id VARCHAR(255) UNIQUE,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
                 );
-                CREATE TABLE IF NOT EXISTS faq_entries (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    keywords_json TEXT NOT NULL,
-                    answer TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS leads (
-                    lead_id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS escalations (
-                    ticket_id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
-                );
+
                 CREATE TABLE IF NOT EXISTS sessions (
-                    user_id TEXT PRIMARY KEY,
-                    updated_at TEXT NOT NULL,
-                    state_json TEXT NOT NULL
+                    user_id VARCHAR(255) PRIMARY KEY,
+                    data JSONB NOT NULL,
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
                 );
+
+                CREATE TABLE IF NOT EXISTS apartments (
+                    id VARCHAR(50) PRIMARY KEY,
+                    title VARCHAR(255) NOT NULL,
+                    city VARCHAR(100) NOT NULL,
+                    district VARCHAR(100),
+                    rooms INT NOT NULL,
+                    max_guests INT NOT NULL,
+                    price_per_night INT NOT NULL,
+                    cleaning_fee INT DEFAULT 0,
+                    deposit INT DEFAULT 0,
+                    rating FLOAT DEFAULT 0,
+                    amenities JSONB DEFAULT '[]'::jsonb,
+                    description TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS booked_ranges (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    apartment_id VARCHAR(50) REFERENCES apartments(id) ON DELETE CASCADE,
+                    check_in DATE NOT NULL,
+                    check_out DATE NOT NULL,
+                    UNIQUE(apartment_id, check_in, check_out)
+                );
+
+                CREATE TABLE IF NOT EXISTS faq_entries (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    question TEXT NOT NULL,
+                    answer TEXT NOT NULL,
+                    apartment_id VARCHAR(50) REFERENCES apartments(id) ON DELETE CASCADE,
+                    keywords JSONB DEFAULT '[]'::jsonb
+                );
+
+                CREATE TABLE IF NOT EXISTS leads (
+                    id VARCHAR(64) PRIMARY KEY,
+                    user_id VARCHAR(255) NOT NULL,
+                    summary TEXT NOT NULL,
+                    name VARCHAR(255),
+                    phone VARCHAR(50),
+                    preferred_contact VARCHAR(50),
+                    apartment_id VARCHAR(50),
+                    check_in DATE,
+                    check_out DATE,
+                    guests INT,
+                    budget_per_night INT,
+                    notes TEXT,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+                );
+
+                CREATE TABLE IF NOT EXISTS escalations (
+                    id VARCHAR(64) PRIMARY KEY,
+                    user_id VARCHAR(255) NOT NULL,
+                    conversation_id UUID,
+                    reason TEXT NOT NULL,
+                    urgency VARCHAR(50) DEFAULT 'normal',
+                    summary TEXT,
+                    status VARCHAR(50) DEFAULT 'pending',
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
+                CREATE INDEX IF NOT EXISTS idx_messages_external_id ON messages(external_message_id);
+                CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                CREATE INDEX IF NOT EXISTS idx_booked_ranges_apartment ON booked_ranges(apartment_id);
                 """
             )
 
-    def _seed_defaults(self) -> None:
-        with self._conn:
-            apt_count = self._conn.execute("SELECT COUNT(*) FROM apartments").fetchone()[0]
-            if apt_count == 0:
-                for apt in DEFAULT_APARTMENTS:
-                    self._conn.execute(
-                        """
-                        INSERT INTO apartments
-                        (id, title, city, district, rooms, max_guests, price_per_night, deposit, rating, amenities_json, rules)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            apt.id,
-                            apt.title,
-                            apt.city,
-                            apt.district,
-                            apt.rooms,
-                            apt.max_guests,
-                            apt.price_per_night,
-                            apt.deposit,
-                            apt.rating,
-                            json.dumps(list(apt.amenities), ensure_ascii=False),
-                            apt.rules,
-                        ),
-                    )
-                    for start_d, end_d in apt.booked_ranges:
-                        self._conn.execute(
-                            "INSERT INTO booked_ranges (apartment_id, check_in, check_out) VALUES (?, ?, ?)",
-                            (apt.id, start_d.isoformat(), end_d.isoformat()),
-                        )
+    async def _seed_demo_data(self) -> None:
+        assert self._pool is not None
+        async with self._pool.acquire() as conn:
+            count = await conn.fetchval("SELECT COUNT(*) FROM apartments")
+            if count > 0:
+                return
 
-            faq_count = self._conn.execute("SELECT COUNT(*) FROM faq_entries").fetchone()[0]
-            if faq_count == 0:
-                for keywords, answer in FAQ_ENTRIES:
-                    self._conn.execute(
-                        "INSERT INTO faq_entries (keywords_json, answer) VALUES (?, ?)",
-                        (json.dumps(list(keywords), ensure_ascii=False), answer),
-                    )
-
-    def _row_to_apartment(self, row: sqlite3.Row) -> Apartment:
-        ranges_rows = self._conn.execute(
-            "SELECT check_in, check_out FROM booked_ranges WHERE apartment_id = ?",
-            (row["id"],),
-        ).fetchall()
-        booked = tuple(
-            (date.fromisoformat(r["check_in"]), date.fromisoformat(r["check_out"]))
-            for r in ranges_rows
-        )
-        return Apartment(
-            id=row["id"],
-            title=row["title"],
-            city=row["city"],
-            district=row["district"],
-            rooms=row["rooms"],
-            max_guests=row["max_guests"],
-            price_per_night=row["price_per_night"],
-            deposit=row["deposit"],
-            rating=row["rating"],
-            amenities=tuple(json.loads(row["amenities_json"])),
-            rules=row["rules"],
-            booked_ranges=booked,
-        )
-
-    def list_apartments(self) -> list[Apartment]:
-        rows = self._conn.execute("SELECT * FROM apartments").fetchall()
-        return [self._row_to_apartment(row) for row in rows]
-
-    def get_apartment(self, apartment_id: str) -> Apartment | None:
-        row = self._conn.execute(
-            "SELECT * FROM apartments WHERE LOWER(id) = LOWER(?)",
-            (apartment_id.strip(),),
-        ).fetchone()
-        return self._row_to_apartment(row) if row else None
-
-    def find_answer(self, query: str) -> str | None:
-        q = query.lower()
-        rows = self._conn.execute("SELECT keywords_json, answer FROM faq_entries").fetchall()
-        for row in rows:
-            keywords = json.loads(row["keywords_json"])
-            if any(kw in q for kw in keywords):
-                return str(row["answer"])
-        return None
-
-    def save_lead(self, record: dict[str, Any]) -> None:
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO leads (lead_id, user_id, created_at, payload_json) VALUES (?, ?, ?, ?)",
-                (
-                    record["lead_id"],
-                    record["user_id"],
-                    record["created_at"],
-                    json.dumps(record, ensure_ascii=False),
-                ),
-            )
-
-    def save_escalation(self, record: dict[str, Any]) -> None:
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO escalations (ticket_id, user_id, created_at, payload_json) VALUES (?, ?, ?, ?)",
-                (
-                    record["ticket_id"],
-                    record["user_id"],
-                    record["created_at"],
-                    json.dumps(record, ensure_ascii=False),
-                ),
-            )
-
-    def get(self, user_id: int | str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT state_json FROM sessions WHERE user_id = ?",
-            (str(user_id),),
-        ).fetchone()
-        return json.loads(row["state_json"]) if row else None
-
-    def save(self, user_id: int | str, state: dict[str, Any]) -> None:
-        now = datetime.now(timezone.utc).isoformat()
-        with self._conn:
-            self._conn.execute(
+            await conn.executemany(
                 """
-                INSERT INTO sessions (user_id, updated_at, state_json)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    updated_at = excluded.updated_at,
-                    state_json = excluded.state_json
+                INSERT INTO apartments
+                (id, title, city, district, rooms, max_guests, price_per_night, cleaning_fee, deposit, rating, amenities, description)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)
                 """,
-                (str(user_id), now, json.dumps(state, ensure_ascii=False)),
+                [
+                    (
+                        apt["id"],
+                        apt["title"],
+                        apt["city"],
+                        apt["district"],
+                        apt["rooms"],
+                        apt["max_guests"],
+                        apt["price_per_night"],
+                        apt["cleaning_fee"],
+                        apt["deposit"],
+                        apt["rating"],
+                        json.dumps(apt["amenities"], ensure_ascii=False),
+                        apt["description"],
+                    )
+                    for apt in DEFAULT_APARTMENTS_DATA
+                ],
             )
 
-    def delete(self, user_id: int | str) -> None:
-        with self._conn:
-            self._conn.execute("DELETE FROM sessions WHERE user_id = ?", (str(user_id),))
+            await conn.executemany(
+                """
+                INSERT INTO faq_entries (question, answer, keywords)
+                VALUES ($1, $2, $3::jsonb)
+                """,
+                [
+                    (
+                        item["question"],
+                        item["answer"],
+                        json.dumps(item["keywords"], ensure_ascii=False),
+                    )
+                    for item in DEFAULT_FAQ_DATA
+                ],
+            )
+
+            booked_rows = [
+                (apt["id"], start_d, end_d)
+                for apt in DEFAULT_APARTMENTS_DATA
+                for start_d, end_d in apt["booked_ranges"]
+            ]
+            if booked_rows:
+                await conn.executemany(
+                    "INSERT INTO booked_ranges (apartment_id, check_in, check_out) VALUES ($1, $2, $3)",
+                    booked_rows,
+                )
+
+    async def close(self) -> None:
+        if self._pool:
+            await self._pool.close()
+
+
+class PostgresSessionStore:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def get(self, user_id: int | str) -> dict[str, Any] | None:
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT data FROM sessions WHERE user_id = $1", str(user_id))
+            if not row:
+                return None
+            raw = row["data"]
+            return json.loads(raw) if isinstance(raw, str) else raw
+
+    async def save(self, user_id: int | str, data: dict[str, Any]) -> None:
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO sessions (user_id, data, updated_at)
+                VALUES ($1, $2::jsonb, NOW())
+                ON CONFLICT (user_id) DO UPDATE SET data = $2::jsonb, updated_at = NOW()
+                """,
+                str(user_id),
+                json.dumps(data, ensure_ascii=False),
+            )
+
+    async def delete(self, user_id: int | str) -> None:
+        async with self._pool.acquire() as conn:
+            await conn.execute("DELETE FROM sessions WHERE user_id = $1", str(user_id))
+
+
+class PostgresApartmentRepository:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def get_by_id(self, apartment_id: str) -> dict[str, Any] | None:
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM apartments WHERE LOWER(id) = LOWER($1)",
+                apartment_id.strip(),
+            )
+            return dict(row) if row else None
+
+    async def get_all(self) -> list[dict[str, Any]]:
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM apartments ORDER BY rating DESC")
+            return [dict(row) for row in rows]
+
+    async def is_available(self, apartment_id: str, check_in: date, check_out: date) -> bool:
+        async with self._pool.acquire() as conn:
+            overlap = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM booked_ranges
+                    WHERE LOWER(apartment_id) = LOWER($1)
+                      AND check_in < $3
+                      AND check_out > $2
+                )
+                """,
+                apartment_id.strip(),
+                check_in,
+                check_out,
+            )
+            return not bool(overlap)
+
+
+class PostgresFaqRepository:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def search(self, query: str, apartment_id: str | None = None) -> dict[str, Any] | None:
+        async with self._pool.acquire() as conn:
+            query_lower = query.lower()
+            rows = await conn.fetch("SELECT * FROM faq_entries")
+            for row in rows:
+                raw_kw = row["keywords"]
+                keywords = json.loads(raw_kw) if isinstance(raw_kw, str) else (raw_kw or [])
+                question = row["question"].lower()
+                answer = row["answer"].lower()
+                if any(kw in query_lower for kw in keywords) or query_lower in question or query_lower in answer:
+                    if apartment_id is None or row["apartment_id"] in (None, apartment_id):
+                        return dict(row)
+            return None
+
+
+class PostgresLeadRepository:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def create(self, lead: dict[str, Any]) -> str:
+        lead_id = f"lead-{uuid4().hex[:8]}"
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO leads (
+                    id, user_id, summary, name, phone, preferred_contact,
+                    apartment_id, check_in, check_out, guests, budget_per_night, notes
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                """,
+                lead_id,
+                lead.get("user_id", "unknown"),
+                lead["summary"],
+                lead.get("name"),
+                lead.get("phone"),
+                lead.get("preferred_contact"),
+                lead.get("apartment_id"),
+                lead.get("check_in"),
+                lead.get("check_out"),
+                lead.get("guests"),
+                lead.get("budget_per_night"),
+                lead.get("notes"),
+            )
+        return lead_id
+
+
+class PostgresEscalationRepository:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self._pool = pool
+
+    async def create(self, escalation: dict[str, Any]) -> str:
+        esc_id = f"esc-{uuid4().hex[:8]}"
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO escalations (id, user_id, conversation_id, reason, urgency, summary)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                """,
+                esc_id,
+                escalation.get("user_id", "unknown"),
+                escalation.get("conversation_id"),
+                escalation["reason"],
+                escalation.get("urgency") or "normal",
+                escalation.get("summary"),
+            )
+        return esc_id
+
+
+async def create_postgres_storage(
+    dsn: str,
+) -> tuple[
+    PostgresApartmentRepository,
+    PostgresFaqRepository,
+    PostgresLeadRepository,
+    PostgresEscalationRepository,
+    PostgresSessionStore,
+    PostgresStorage,
+]:
+    storage = PostgresStorage(dsn)
+    await storage.initialize()
+    assert storage._pool is not None
+    return (
+        PostgresApartmentRepository(storage._pool),
+        PostgresFaqRepository(storage._pool),
+        PostgresLeadRepository(storage._pool),
+        PostgresEscalationRepository(storage._pool),
+        PostgresSessionStore(storage._pool),
+        storage,
+    )

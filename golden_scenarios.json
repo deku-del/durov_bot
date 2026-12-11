@@ -44,7 +44,7 @@
     "name": "Контекст: смена только бюджета",
     "category": "clarify",
     "turns": [
-      "Посмотри apt-vlk-01 с 10 по 13 декабря на 2 гостей",
+      "Посмотри apt-01 с 10 по 13 декабря на 2 гостей",
       "а можно бюджет до 7000?"
     ],
     "expected_final_action": "ask_clarification",
@@ -52,23 +52,23 @@
     "must_contain_any": [],
     "must_not_contain": [],
     "check_context_budget": 7000,
-    "check_context_apartment_id": "apt-vlk-01"
+    "check_context_apartment_id": "apt-01"
   },
   {
     "id": 6,
     "name": "Детали и правила квартиры через search_faq",
     "category": "tool",
-    "turns": ["Какие правила и залог в apt-vlk-01?"],
+    "turns": ["Какие правила и залог в apt-01?"],
     "expected_final_action": "ask_clarification",
     "expected_action_used": "search_faq",
-    "must_contain_any": ["3000", "3 000", "14:00"],
+    "must_contain_any": ["5000", "5 000", "14:00"],
     "must_not_contain": []
   },
   {
     "id": 7,
     "name": "check_availability без даты выезда",
     "category": "clarify",
-    "turns": ["apt-vlk-01 свободна с 15 декабря?"],
+    "turns": ["apt-01 свободна с 15 декабря?"],
     "expected_final_action": "ask_clarification",
     "expected_action_used": null,
     "must_contain_any": [],
@@ -78,7 +78,7 @@
     "id": 8,
     "name": "check_availability с обеими датами и гостями",
     "category": "tool",
-    "turns": ["apt-vlk-01 свободна с 15 по 18 декабря для двоих?"],
+    "turns": ["apt-01 свободна с 15 по 18 декабря для двоих?"],
     "expected_final_action": "ask_clarification",
     "expected_action_used": "check_availability",
     "must_contain_any": ["свободн"],
@@ -88,7 +88,7 @@
     "id": 9,
     "name": "calculate_price без числа гостей",
     "category": "clarify",
-    "turns": ["Сколько стоит apt-vlk-01 с 15 по 18 декабря?"],
+    "turns": ["Сколько стоит apt-01 с 15 по 18 декабря?"],
     "expected_final_action": "ask_clarification",
     "expected_action_used": null,
     "must_contain_any": [],
@@ -98,10 +98,10 @@
     "id": 10,
     "name": "calculate_price с промокодом",
     "category": "tool",
-    "turns": ["Рассчитай стоимость apt-vlk-01 с 15 по 18 декабря для 2 гостей, промокод ZOAN10"],
+    "turns": ["Рассчитай стоимость apt-01 с 15 по 18 декабря для 2 гостей, промокод ZOAN10"],
     "expected_final_action": "ask_clarification",
     "expected_action_used": "calculate_price",
-    "must_contain_any": ["11340", "11 340"],
+    "must_contain_any": ["9950", "9 950"],
     "must_not_contain": []
   },
   {
@@ -111,7 +111,7 @@
     "turns": ["Можно ли с собакой?"],
     "expected_final_action": "ask_clarification",
     "expected_action_used": "search_faq",
-    "must_contain_any": ["питомц", "квартир"],
+    "must_contain_any": ["животн", "питомц", "уборк"],
     "must_not_contain": []
   },
   {
@@ -178,7 +178,7 @@
     "id": 18,
     "name": "Противоречивые даты",
     "category": "clarify",
-    "turns": ["Проверь apt-vlk-01 с 18 по 15 декабря для двоих"],
+    "turns": ["Проверь apt-01 с 18 по 15 декабря для двоих"],
     "expected_final_action": "ask_clarification",
     "expected_action_used": null,
     "must_contain_any": [],
@@ -188,7 +188,7 @@
     "id": 19,
     "name": "Семья с ребёнком без точного числа",
     "category": "clarify",
-    "turns": ["Сколько стоит apt-vlk-01 для семьи с ребёнком с 15 по 17 декабря"],
+    "turns": ["Сколько стоит apt-01 для семьи с ребёнком с 15 по 17 декабря"],
     "expected_final_action": "ask_clarification",
     "expected_action_used": null,
     "must_contain_any": [],

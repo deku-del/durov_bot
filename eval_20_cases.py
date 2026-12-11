@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from openai import AsyncOpenAI
 
-from bot_engine import OpenAICompatibleClient, ZoanEngine
+from bot_engine import ZoanEngine
+from llm_clients import GeminiClient
 from prompt import SYSTEM_PROMPT
 from schemas import TOOL_ACTIONS, AgentDecision
 from tools import RentalTools
@@ -187,13 +187,13 @@ class OfflineReferenceLLM:
                 preferred_contact="phone",
             )
         if "правила и залог" in q:
-            return _flat_decision("search_faq", query=last, apartment_id="apt-vlk-01")
+            return _flat_decision("search_faq", query=last, apartment_id="apt-01")
         if "собакой" in q:
             return _flat_decision("search_faq", query="проживание с собакой питомцы правила")
         if "рассчитай" in q:
             return _flat_decision(
                 "calculate_price",
-                apartment_id="apt-vlk-01",
+                apartment_id="apt-01",
                 check_in="2026-12-15",
                 check_out="2026-12-18",
                 guests=2,
@@ -205,7 +205,7 @@ class OfflineReferenceLLM:
                 reply="Уточните, пожалуйста, сколько будет гостей?",
                 clarify_questions=["Сколько гостей планируется?"],
                 missing_parameters=["guests"],
-                apartment_id="apt-vlk-01",
+                apartment_id="apt-01",
                 confidence=0.55,
             )
         if "unknown-999" in q:
@@ -218,15 +218,15 @@ class OfflineReferenceLLM:
         if "свободна с 15 по 18" in q:
             return _flat_decision(
                 "check_availability",
-                apartment_id="apt-vlk-01",
+                apartment_id="apt-01",
                 check_in="2026-12-15",
                 check_out="2026-12-18",
                 guests=2,
             )
-        if "посмотри apt-vlk-01" in q:
+        if "посмотри apt-01" in q:
             return _flat_decision(
                 "check_availability",
-                apartment_id="apt-vlk-01",
+                apartment_id="apt-01",
                 check_in="2026-12-10",
                 check_out="2026-12-13",
                 guests=2,
@@ -234,7 +234,7 @@ class OfflineReferenceLLM:
         if "до 7000" in q:
             return _flat_decision(
                 "ask_clarification",
-                reply="Зафиксировала бюджет до 7000 ₽/ночь. Передать заявку менеджеру на apt-vlk-01 с 10 по 13 декабря для 2 гостей?",
+                reply="Зафиксировала бюджет до 7000 ₽/ночь. Передать заявку менеджеру на apt-01 с 10 по 13 декабря для 2 гостей?",
                 clarify_questions=["Укажите телефон для передачи заявки менеджеру."],
                 budget_per_night=7000,
             )
@@ -298,15 +298,13 @@ async def run_evaluation(live: bool = False) -> EvalStats:
     stats = EvalStats(total_cases=len(cases))
 
     if live:
-        api_key = os.getenv("OPENAI_API_KEY", "")
-        if not api_key or api_key == "your_openai_api_key_here":
-            raise RuntimeError("Для --live режима укажите реальный OPENAI_API_KEY в .env")
-        client = AsyncOpenAI(
+        api_key = os.getenv("GEMINI_API_KEY", "")
+        if not api_key or api_key == "your_gemini_api_key_here":
+            raise RuntimeError("Для --live режима укажите реальный GEMINI_API_KEY в .env")
+        base_llm: Any = GeminiClient(
             api_key=api_key,
-            base_url=os.getenv("OPENAI_BASE_URL") or None,
-            timeout=30.0,
+            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         )
-        base_llm: Any = OpenAICompatibleClient(client=client, model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
     else:
         base_llm = OfflineReferenceLLM()
 

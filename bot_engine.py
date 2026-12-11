@@ -1,4 +1,5 @@
-"""Оркестратор диалога ZoanEngine под плоский контракт AgentDecision (6 действий)."""
+# filename: bot_engine.py
+"""Оркестратор диалога ZoanEngine: работа с Gemini или MockAgent."""
 
 from __future__ import annotations
 
@@ -8,51 +9,19 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from openai import BadRequestError
 from pydantic import ValidationError
 
+from llm_clients import LLMClientProtocol
+from mock_agent import MockAgent, format_nights
 from prompt import SYSTEM_PROMPT
 from schemas import CONTEXT_PARAMETER_KEYS, TOOL_ACTIONS, AgentDecision
 from storage import InMemorySessionStore, SessionStore, maybe_await
 from tools import RentalTools
 
 logger = logging.getLogger(__name__)
-
-
-class ChatCompletionsProtocol(Protocol):
-    async def complete(self, messages: list[dict[str, str]]) -> str: ...
-
-
-class OpenAICompatibleClient:
-    """Тонкая обёртка над AsyncOpenAI для простого переключения между провайдерами."""
-
-    def __init__(self, client: Any, model: str, temperature: float = 0.2) -> None:
-        self._client = client
-        self._model = model
-        self._temperature = temperature
-
-    async def complete(self, messages: list[dict[str, str]]) -> str:
-        try:
-            response = await self._client.chat.completions.create(
-                model=self._model,
-                messages=messages,
-                temperature=self._temperature,
-                response_format={"type": "json_object"},
-            )
-        except BadRequestError:
-            logger.info("Provider rejected response_format=json_object, retrying without it")
-            response = await self._client.chat.completions.create(
-                model=self._model,
-                messages=messages,
-                temperature=self._temperature,
-            )
-
-        if not response.choices:
-            return ""
-        return response.choices[0].message.content or ""
 
 
 def current_date_in_timezone(timezone_name: str = "Europe/Moscow") -> date:
@@ -85,9 +54,11 @@ class UserSession:
 
 
 class ZoanEngine:
+    """Управляет циклом диалога: сообщение -> AgentDecision -> ToolResult -> финальный ответ."""
+
     def __init__(
         self,
-        llm: ChatCompletionsProtocol,
+        llm: LLMClientProtocol,
         tools: RentalTools,
         max_history: int = 20,
         max_tool_steps: int = 3,
@@ -95,6 +66,8 @@ class ZoanEngine:
         today_fn: Callable[[], date] | None = None,
         session_store: SessionStore | None = None,
         min_tool_confidence: float = 0.65,
+        use_mock_agent: bool = False,
+        fast_tool_reply: bool = False,
     ) -> None:
         self._llm = llm
         self._tools = tools
@@ -104,7 +77,10 @@ class ZoanEngine:
         self._today_fn = today_fn
         self._session_store: SessionStore = session_store or InMemorySessionStore()
         self._min_tool_confidence = min_tool_confidence
+        self._use_mock_agent = use_mock_agent
+        self._fast_tool_reply = fast_tool_reply
         self._user_locks: dict[str, asyncio.Lock] = {}
+        self._mock_agent = MockAgent(today_fn=self._today_fn) if use_mock_agent else None
 
     def _get_lock(self, user_id: int | str) -> asyncio.Lock:
         key = str(user_id)
@@ -113,11 +89,6 @@ class ZoanEngine:
             lock = asyncio.Lock()
             self._user_locks[key] = lock
         return lock
-
-    def reset_session(self, user_id: int | str) -> None:
-        res = self._session_store.delete(user_id)
-        if res is not None:
-            raise TypeError("Use await areset_session() with async SessionStore")
 
     async def areset_session(self, user_id: int | str) -> None:
         async with self._get_lock(user_id):
@@ -131,7 +102,6 @@ class ZoanEngine:
         await maybe_await(self._session_store.save(user_id, session.to_dict()))
 
     async def handle_message(self, user_id: int | str, text: str) -> AgentDecision:
-        """Обрабатывает сообщение пользователя через цикл AgentDecision -> ToolResult -> ответ."""
         safe_text = self._sanitize_user_text(text)
         if not safe_text.strip():
             return AgentDecision(
@@ -165,22 +135,17 @@ class ZoanEngine:
                 )
                 decision = self._sanitize_decision_reply(decision)
 
-                # Эскалация: регистрируем тикет и завершаем шаг.
                 if decision.action == "escalate":
                     try:
                         await self._tools.aexecute(decision, user_id=user_id)
                     except Exception:
-                        logger.exception("Failed to record escalation for user %s", user_id)
+                        logger.exception("Не удалось сохранить эскалацию для пользователя %s", user_id)
                     session.messages.append({"role": "assistant", "content": decision.model_dump_json()})
                     self._trim_history(session)
                     await self._save_session(user_id, session)
                     return decision
 
-                # Порог уверенности: при confidence < 0.65 не вызываем действие наугад.
-                if (
-                    decision.action in TOOL_ACTIONS
-                    and decision.confidence < self._min_tool_confidence
-                ):
+                if decision.action in TOOL_ACTIONS and decision.confidence < self._min_tool_confidence:
                     questions = decision.clarify_questions or [
                         "Уточните, пожалуйста, номер квартиры, даты заезда и выезда или количество гостей."
                     ]
@@ -192,14 +157,12 @@ class ZoanEngine:
                         }
                     )
 
-                # Текстовый ответ / уточнение: завершаем ход.
                 if decision.action == "ask_clarification":
-                    session.messages.append({"role": "assistant", "content": decision.model_dump_json()})
+                    session.messages.append({"role": "assistant", "content": self._compact_decision_json(decision)})
                     self._trim_history(session)
                     await self._save_session(user_id, session)
                     return decision
 
-                # Защита от повторного вызова того же действия с теми же параметрами.
                 action_key = (
                     decision.action,
                     json.dumps(decision.action_payload(), sort_keys=True, ensure_ascii=False),
@@ -220,14 +183,14 @@ class ZoanEngine:
                     continue
                 seen_actions.add(action_key)
 
-                session.messages.append({"role": "assistant", "content": decision.model_dump_json()})
+                session.messages.append({"role": "assistant", "content": self._compact_decision_json(decision)})
                 try:
                     tool_result = await self._tools.aexecute(decision, user_id=user_id)
                 except (ValidationError, KeyError, ValueError) as exc:
-                    logger.warning("Action execution error (%s): %s", decision.action, exc)
+                    logger.warning("Ошибка параметров действия (%s): %s", decision.action, exc)
                     tool_result = {"ok": False, "error": "invalid_action_parameters"}
                 except Exception:
-                    logger.exception("Unexpected action failure (%s)", decision.action)
+                    logger.exception("Сбой выполнения действия (%s)", decision.action)
                     tool_result = {"ok": False, "error": "internal_tool_error"}
 
                 session.messages.append(
@@ -235,21 +198,44 @@ class ZoanEngine:
                         "role": "user",
                         "content": (
                             f"[TOOL_RESULT action={decision.action}]\n"
-                            f"{json.dumps(tool_result, ensure_ascii=False)}"
+                            f"{json.dumps(tool_result, ensure_ascii=False, default=str)}"
                         ),
                     }
                 )
                 self._trim_history(session)
 
-            await self._save_session(user_id, session)
-            return AgentDecision(
-                action="ask_clarification",
-                reply="Не удалось завершить обработку запроса. Пожалуйста, уточните детали или попросите соединить с оператором.",
-                clarify_questions=["Уточните, пожалуйста, ваш запрос или попросите позвать оператора."],
+                # В быстром режиме для LLM формируем ответ по шаблону сразу, без второго вызова API.
+                # Для MockAgent не прерываем цикл, чтобы работала цепочка check_availability -> calculate_price.
+                if self._fast_tool_reply and not self._use_mock_agent:
+                    fast_decision = self._format_fast_tool_reply(decision.action, tool_result)
+                    if fast_decision is not None:
+                        session.messages.append({"role": "assistant", "content": self._compact_decision_json(fast_decision)})
+                        self._trim_history(session)
+                        await self._save_session(user_id, session)
+                        return fast_decision
+
+            escalation = AgentDecision(
+                action="escalate",
+                reply="Не удалось завершить обработку запроса автоматически. Передаю диалог оператору — он поможет вам в ближайшее время.",
+                reason="Превышен лимит шагов обработки сообщения",
+                urgency="normal",
+                summary=f"Превышен лимит шагов ({self._max_tool_steps}) при обработке запроса: {safe_text[:150]}",
                 confidence=0.2,
+                needs_human=True,
             )
+            try:
+                await self._tools.aexecute(escalation, user_id=user_id)
+            except Exception:
+                logger.exception("Не удалось сохранить эскалацию при превышении лимита шагов для %s", user_id)
+            session.messages.append({"role": "assistant", "content": self._compact_decision_json(escalation)})
+            self._trim_history(session)
+            await self._save_session(user_id, session)
+            return escalation
 
     async def _ask_llm(self, session: UserSession) -> AgentDecision | None:
+        if self._use_mock_agent:
+            return await self._get_decision_from_mock(session)
+
         today = self._today_fn() if self._today_fn else current_date_in_timezone(self._timezone_name)
         service_lines = [
             "# СЛУЖЕБНЫЙ КОНТЕКСТ",
@@ -272,14 +258,14 @@ class ZoanEngine:
         try:
             raw = await self._llm.complete(messages)
         except Exception:
-            logger.exception("LLM request failed")
+            logger.exception("Ошибка запроса к LLM")
             return None
 
         parsed = self._parse_decision(raw)
         if parsed is not None:
             return parsed
 
-        logger.warning("Invalid JSON from LLM, retrying once")
+        logger.warning("Невалидный JSON от LLM, выполняем один повторный запрос")
         try:
             retry_messages = [
                 *messages,
@@ -292,8 +278,100 @@ class ZoanEngine:
             raw_retry = await self._llm.complete(retry_messages)
             return self._parse_decision(raw_retry)
         except Exception:
-            logger.exception("LLM retry failed")
+            logger.exception("Повторный запрос к LLM завершился ошибкой")
             return None
+
+    async def _get_decision_from_mock(self, session: UserSession) -> AgentDecision | None:
+        assert self._mock_agent is not None
+        context: dict[str, Any] = {"last_parameters": session.last_parameters}
+
+        if session.messages and session.messages[-1]["role"] == "user":
+            content = session.messages[-1]["content"]
+            if content.startswith("[TOOL_RESULT"):
+                match = re.search(r"\[TOOL_RESULT action=(\w+)\]\n(.+)", content, re.DOTALL)
+                if match:
+                    context["last_tool_result"] = {
+                        "name": match.group(1),
+                        "data": json.loads(match.group(2)),
+                    }
+
+        last_user_text = ""
+        for msg in reversed(session.messages):
+            if msg["role"] == "user" and not msg["content"].startswith("[TOOL_RESULT"):
+                last_user_text = msg["content"]
+                break
+
+        try:
+            return self._mock_agent.decide(last_user_text, context)
+        except Exception as exc:
+            logger.error("Ошибка MockAgent: %s", exc)
+            return None
+
+    @staticmethod
+    def _compact_decision_json(decision: AgentDecision) -> str:
+        """Сжимает JSON решения для истории, убирая пустые null/[] поля."""
+        compact = {
+            k: v
+            for k, v in decision.model_dump(mode="json").items()
+            if v is not None and v != []
+        }
+        return json.dumps(compact, ensure_ascii=False)
+
+    @staticmethod
+    def _format_fast_tool_reply(action: str, data: dict[str, Any]) -> AgentDecision | None:
+        """Мгновенно формирует ответ по шаблону из ToolResult (экономит второй вызов LLM)."""
+        if not data.get("ok"):
+            return None
+        if action == "check_availability":
+            if data.get("available"):
+                return AgentDecision(
+                    action="ask_clarification",
+                    reply=(
+                        f"Отличные новости! Квартира {data.get('title') or data.get('apartment_id')} свободна "
+                        f"с {data.get('check_in')} по {data.get('check_out')}. "
+                        "Хотите рассчитать полную стоимость? Например, напишите: «Рассчитай стоимость для 2 гостей»."
+                    ),
+                    clarify_questions=["Рассчитать полную стоимость проживания?"],
+                    confidence=0.95,
+                )
+            return AgentDecision(
+                action="ask_clarification",
+                reply=(
+                    f"К сожалению, квартира {data.get('title') or data.get('apartment_id')} занята на выбранные даты. "
+                    "Могу проверить другие даты или передать заявку менеджеру — например, напишите: "
+                    "«Проверь на 20–24 июня» или «Оставь заявку менеджеру»."
+                ),
+                clarify_questions=["Проверить другие даты или оставить заявку менеджеру?"],
+                confidence=0.95,
+            )
+        if action == "calculate_price":
+            nights_text = format_nights(int(data.get("nights") or 0))
+            return AgentDecision(
+                action="ask_clarification",
+                reply=(
+                    f"Для {data.get('title') or data.get('apartment_id')} на {nights_text} "
+                    f"стоимость составляет {data.get('total_price')} ₽ "
+                    f"(уборка {data.get('cleaning_fee', 0)} ₽). Залог: {data.get('deposit', 0)} ₽ (возвращается при выезде). "
+                    "Если всё подходит, напишите: «Оставь заявку менеджеру» и при желании укажите телефон."
+                ),
+                clarify_questions=["Оставить заявку менеджеру?"],
+                confidence=0.95,
+            )
+        if action == "search_faq" and data.get("found"):
+            return AgentDecision(
+                action="ask_clarification",
+                reply=str(data.get("answer") or "Уточните детали у менеджера."),
+                clarify_questions=["Есть ли ещё вопросы по проживанию?"],
+                confidence=0.92,
+            )
+        if action == "create_lead":
+            return AgentDecision(
+                action="ask_clarification",
+                reply="Заявка передана менеджеру. Он свяжется с вами для подтверждения деталей.",
+                clarify_questions=["Чем ещё могу помочь?"],
+                confidence=0.95,
+            )
+        return None
 
     @staticmethod
     def _merge_parameters(prev: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
