@@ -496,6 +496,60 @@ class TestZoanEngineStress(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(decision.needs_human)
         self.assertEqual(len(db.escalations), 1)
 
+    async def test_invalid_decision_and_tool_failure_handled_safely(self) -> None:
+        called: list[str] = []
+
+        class SpyTools(RentalTools):
+            async def aexecute(self, decision, user_id):
+                called.append(decision.action)
+                if decision.action == "check_availability":
+                    raise RuntimeError("DB connection lost")
+                return await super().aexecute(decision, user_id)
+
+        # 1. Неразрешённое действие не должно доходить до вызова инструмента.
+        bad_llm = FakeLLM([json.dumps({"action": "delete_all"}), json.dumps({"action": "delete_all"})])
+        engine_bad = ZoanEngine(llm=bad_llm, tools=SpyTools())
+        res_bad = await engine_bad.handle_message(903, "удали всё")
+        self.assertEqual(called, [])
+        self.assertEqual(res_bad.action, "ask_clarification")
+
+        # 2. Сбой инструмента обрабатывается безопасно без утечки исключения.
+        fail_llm = FakeLLM(
+            [
+                json.dumps({"action": "check_availability", "apartment_id": "apt-01", "check_in": "2027-06-10", "check_out": "2027-06-12"}),
+                json.dumps({"action": "ask_clarification", "reply": "Сервис временно недоступен, попробуйте позже."}),
+            ]
+        )
+        engine_fail = ZoanEngine(llm=fail_llm, tools=SpyTools())
+        res_fail = await engine_fail.handle_message(904, "apt-01 с 10 по 12 июня 2027?")
+        self.assertEqual(called, ["check_availability"])
+        self.assertNotIn("DB connection lost", res_fail.reply)
+
+    async def test_mock_agent_busy_apartment_does_not_calculate_price(self) -> None:
+        tools = RentalTools(today_fn=lambda: date(2026, 12, 6))
+        called_actions: list[str] = []
+        orig_aexecute = tools.aexecute
+
+        async def wrapped_aexecute(decision, user_id):
+            called_actions.append(decision.action)
+            return await orig_aexecute(decision, user_id)
+
+        tools.aexecute = wrapped_aexecute  # type: ignore[method-assign]
+        engine = ZoanEngine(
+            llm=MockLLMClient(),
+            tools=tools,
+            use_mock_agent=True,
+            fast_tool_reply=True,
+            today_fn=lambda: date(2026, 12, 6),
+        )
+        decision = await engine.handle_message(
+            905,
+            "Свободна ли квартира apt-02 с 10 по 14 июня для двоих? Сколько это будет стоить?",
+        )
+        self.assertEqual(called_actions, ["check_availability"])
+        self.assertIn("занята", decision.reply)
+        self.assertNotIn("Залог", decision.reply)
+
     def test_current_date_in_timezone_works(self) -> None:
         self.assertIsInstance(current_date_in_timezone("Europe/Moscow"), date)
         self.assertIsInstance(current_date_in_timezone("Invalid/Zone"), date)
