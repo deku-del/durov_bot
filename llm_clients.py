@@ -54,10 +54,7 @@ class GeminiClient:
             else:
                 dialogue_lines.append(f"USER: {content}")
 
-        contents = (
-            "\n\n".join(dialogue_lines)
-            + "\n\nВерни строго валидный JSON в формате AgentDecision без markdown и лишнего текста."
-        )
+        contents = "\n\n".join(dialogue_lines)
 
         config = types.GenerateContentConfig(
             temperature=self._temperature,

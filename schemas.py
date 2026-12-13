@@ -36,6 +36,7 @@ MissingParameter = Literal[
     "check_in",
     "check_out",
     "guests",
+    "budget_per_night",
     "query",
     "summary",
 ]

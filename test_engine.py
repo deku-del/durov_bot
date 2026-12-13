@@ -114,6 +114,12 @@ class TestPromptAndSchemas(unittest.TestCase):
             "[TOOL_RESULT action=...]",
             "[USER_TOOL_RESULT ...]",
             "0.65",
+            "MockAgent",
+            "Pydantic",
+            "tools/registry.py",
+            "Превышен лимит шагов",
+            "fixtures",
+            "golden-сценариев",
         ):
             self.assertIn(required, SYSTEM_PROMPT)
 

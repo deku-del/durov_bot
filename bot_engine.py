@@ -61,7 +61,7 @@ class ZoanEngine:
         llm: LLMClientProtocol,
         tools: RentalTools,
         max_history: int = 20,
-        max_tool_steps: int = 3,
+        max_tool_steps: int = 10,
         timezone_name: str = "Europe/Moscow",
         today_fn: Callable[[], date] | None = None,
         session_store: SessionStore | None = None,
@@ -217,7 +217,7 @@ class ZoanEngine:
             escalation = AgentDecision(
                 action="escalate",
                 reply="Не удалось завершить обработку запроса автоматически. Передаю диалог оператору — он поможет вам в ближайшее время.",
-                reason="Превышен лимит шагов обработки сообщения",
+                reason="Превышен лимит шагов",
                 urgency="normal",
                 summary=f"Превышен лимит шагов ({self._max_tool_steps}) при обработке запроса: {safe_text[:150]}",
                 confidence=0.2,
@@ -272,7 +272,7 @@ class ZoanEngine:
                 {"role": "assistant", "content": raw},
                 {
                     "role": "user",
-                    "content": "Верни строго валидный плоский JSON по схеме AgentDecision без markdown и лишнего текста.",
+                    "content": "[SYSTEM_RETRY] Предыдущий ответ не прошёл валидацию JSON. Верни строго валидный плоский JSON по схеме AgentDecision без markdown и лишнего текста.",
                 },
             ]
             raw_retry = await self._llm.complete(retry_messages)

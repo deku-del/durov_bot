@@ -85,7 +85,7 @@ class MockAgent:
                 action="escalate",
                 reply="Передаю ваш запрос оператору — он свяжется с вами в ближайшее время.",
                 reason=text.strip() or "Запрос требует участия оператора",
-                urgency="high" if re.search(r"\b(нет воды|протечк\w*|срочно)\b", q) else "normal",
+                urgency="high" if re.search(r"\b(нет воды|протечек\w*|срочно)\b", q) else "normal",
                 summary=f"Эскалация по запросу: {text[:150]}",
                 confidence=0.98,
                 needs_human=True,
@@ -110,7 +110,7 @@ class MockAgent:
             )
 
         # 5. Вопросы про правила / FAQ.
-        if re.search(r"\b(залог\w*|животн\w*|собак\w*|кошк\w*|питом\w*|заезд\w*|выезд\w*|кури\w*|курени\w*|правил\w*)\b", q):
+        if re.search(r"\b(залог\w*|животные\w*|собак\w*|кошек\w*|питомцы\w*|заезд\w*|выезд\w*|курение\w*|правила\w*)\b", q):
             apt_id = self._extract_apartment_id(q) or last_params.get("apartment_id")
             return AgentDecision(
                 action="search_faq",
@@ -120,7 +120,7 @@ class MockAgent:
             )
 
         # 6. Заявка менеджеру.
-        if re.search(r"\bзаявк\w*\b", q):
+        if re.search(r"\bзаявк(?:а|у|и|е|ой|ам|ами|ах)?\b", q):
             phone_match = re.search(r"(\+?\d[\d\s\-()]{8,}\d)", text)
             return AgentDecision(
                 action="create_lead",
@@ -240,19 +240,39 @@ class MockAgent:
                 confidence=0.95,
             )
 
-        # 8. Если не хватает данных — уточняем только то, что ещё неизвестно, сохраняя город/квартиру/даты.
+        # 8. Если не хватает данных — уточняем только то, что ещё неизвестно, сохраняя город/квартиру/даты/бюджет.
         city = self._extract_city(q) or self._city_from_notes(last_params.get("notes"))
         notes_val = f"Город: {city}" if city else last_params.get("notes")
+        budget = self._extract_budget(q, expect_budget=("бюджет" in last_reply or "цену за ночь" in last_reply)) or last_params.get("budget_per_night")
+        budget_skipped = bool(re.search(r"\b(не важно|неважно|без разницы|любой|любая|без бюджета|не хочу)\b", q))
 
         if city and dates and not apt_id:
             if guests:
+                if not budget and not budget_skipped:
+                    return AgentDecision(
+                        action="ask_clarification",
+                        reply=(
+                            f"Отлично! Осталось только уточнить желаемую цену за ночь "
+                            f"(например: до 8 000 ₽ или «не важно»)."
+                        ),
+                        clarify_questions=["Какой ориентировочный бюджет за ночь?"],
+                        missing_parameters=["budget_per_night"],
+                        check_in=dates[0],
+                        check_out=dates[1],
+                        guests=guests,
+                        notes=notes_val,
+                        confidence=0.6,
+                    )
+                budget_text = f", бюджет до {budget} ₽/ночь" if budget else ", бюджет не указан"
+                lead_notes = notes_val if budget else f"{notes_val}; Бюджет не указан".lstrip("; ")
                 return AgentDecision(
                     action="create_lead",
-                    summary=f"Подбор квартиры: город {city}, с {dates[0].isoformat()} по {dates[1].isoformat()}, гостей: {guests}",
+                    summary=f"Подбор квартиры: город {city}, с {dates[0].isoformat()} по {dates[1].isoformat()}, гостей: {guests}{budget_text}",
                     check_in=dates[0],
                     check_out=dates[1],
                     guests=guests,
-                    notes=notes_val,
+                    budget_per_night=budget,
+                    notes=lead_notes,
                     confidence=0.9,
                 )
             return AgentDecision(
@@ -262,6 +282,7 @@ class MockAgent:
                 missing_parameters=["guests"],
                 check_in=dates[0],
                 check_out=dates[1],
+                budget_per_night=budget,
                 notes=notes_val,
                 confidence=0.55,
             )
@@ -397,7 +418,27 @@ class MockAgent:
 
     @staticmethod
     def _asks_availability(text: str) -> bool:
-        return bool(re.search(r"\b(свободн\w*|доступн\w*|занят\w*)\b", text))
+        return bool(
+            re.search(
+                r"\b(свободна|свободен|свободны|свободно|доступна|доступен|доступны|доступно|занята|занят|заняты|занято)\b",
+                text,
+            )
+        )
+
+    @staticmethod
+    def _extract_budget(text: str, expect_budget: bool = False) -> int | None:
+        m = re.search(r"(?:до|бюджет|по|за)\s*(\d[\d\s]{2,6})\s*(?:₽|руб|р\b)?", text)
+        if m:
+            val = int(m.group(1).replace(" ", ""))
+            if val >= 500:
+                return val
+        if expect_budget:
+            m_plain = re.search(r"\b(\d[\d\s]{2,6})\b", text)
+            if m_plain:
+                val = int(m_plain.group(1).replace(" ", ""))
+                if val >= 500:
+                    return val
+        return None
 
     @staticmethod
     def _extract_city(text: str) -> str | None:
