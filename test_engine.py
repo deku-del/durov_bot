@@ -560,6 +560,56 @@ class TestZoanEngineStress(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(current_date_in_timezone("Europe/Moscow"), date)
         self.assertIsInstance(current_date_in_timezone("Invalid/Zone"), date)
 
+    async def test_mock_agent_clarifies_district_and_lists_available_with_addresses(self) -> None:
+        tools = RentalTools(today_fn=lambda: date(2026, 12, 6))
+        engine = ZoanEngine(
+            llm=MockLLMClient(),
+            tools=tools,
+            use_mock_agent=True,
+            today_fn=lambda: date(2026, 12, 6),
+        )
+
+        # 1. При подборе без района/адреса бот уточняет район или адрес.
+        r1 = await engine.handle_message(950, "Ищу квартиру в Москве с 10 по 14 июня для 2 гостей")
+        self.assertEqual(r1.action, "ask_clarification")
+        self.assertIn("district", r1.missing_parameters)
+        self.assertIn("address", r1.missing_parameters)
+        self.assertIn("район", r1.reply.lower())
+
+        # 2. В районе Арбат с 10 по 14 июня 2027 apt-02 занята, поэтому показывается только доступная apt-05 с адресом.
+        r2 = await engine.handle_message(950, "район Арбат")
+        self.assertEqual(r2.action, "ask_clarification")
+        self.assertIn("apt-05", r2.reply)
+        self.assertIn("Староконюшенный пер., д. 5, кв. 12", r2.reply)
+        self.assertNotIn("apt-02", r2.reply)
+
+        # 3. В Центральном районе на эти даты доступны обе квартиры — показываются обе с адресами.
+        r3 = await engine.handle_message(950, "А в Центральном районе?")
+        self.assertEqual(r3.action, "ask_clarification")
+        self.assertIn("apt-01", r3.reply)
+        self.assertIn("ул. Тверская, д. 12, кв. 45", r3.reply)
+        self.assertIn("apt-04", r3.reply)
+        self.assertIn("ул. Петровка, д. 19, кв. 8", r3.reply)
+
+    async def test_address_search_and_fast_tool_reply_for_district(self) -> None:
+        tools = RentalTools(today_fn=lambda: date(2026, 12, 6))
+        addr_res = await tools.aexecute(
+            AgentDecision.model_validate({"action": "check_availability", "address": "ул. Тверская, 12"}),
+            user_id=1,
+        )
+        self.assertTrue(addr_res["ok"])
+        self.assertEqual([a["apartment_id"] for a in addr_res["apartments"]], ["apt-01"])
+        self.assertIn("Тверская", addr_res["apartments"][0]["address"])
+
+        llm = FakeLLM([json.dumps({"action": "check_availability", "district": "Невский"})])
+        engine = ZoanEngine(llm=llm, tools=tools, fast_tool_reply=True, today_fn=lambda: date(2026, 12, 6))
+        decision = await engine.handle_message(951, "Покажи квартиры в Невском районе")
+        self.assertEqual(len(llm.calls), 1)
+        self.assertIn("apt-03", decision.reply)
+        self.assertIn("Невский проспект, д. 85, кв. 14", decision.reply)
+        self.assertIn("apt-06", decision.reply)
+        self.assertIn("ул. Восстания, д. 18, кв. 7", decision.reply)
+
 
 if __name__ == "__main__":
     unittest.main()

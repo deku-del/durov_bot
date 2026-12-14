@@ -33,6 +33,8 @@ ActionType = Literal[
 ]
 MissingParameter = Literal[
     "apartment_id",
+    "district",
+    "address",
     "check_in",
     "check_out",
     "guests",
@@ -49,6 +51,8 @@ TOOL_ACTIONS: frozenset[str] = frozenset(
 
 CONTEXT_PARAMETER_KEYS: tuple[str, ...] = (
     "apartment_id",
+    "district",
+    "address",
     "check_in",
     "check_out",
     "guests",
@@ -73,6 +77,8 @@ class AgentDecision(BaseModel):
     clarify_questions: SafeStrList = Field(default_factory=list)
     missing_parameters: SafeMissingList = Field(default_factory=list)
     apartment_id: str | None = None
+    district: str | None = None
+    address: str | None = None
     check_in: date | None = None
     check_out: date | None = None
     guests: int | None = Field(default=None, ge=1, le=50)
@@ -96,8 +102,16 @@ class AgentDecision(BaseModel):
             raise ValueError("check_out must be after check_in")
 
         if self.action == "check_availability":
-            if not self.apartment_id or not self.check_in or not self.check_out:
-                raise ValueError("check_availability requires apartment_id, check_in, check_out")
+            if self.apartment_id:
+                if not self.check_in or not self.check_out:
+                    raise ValueError("check_availability requires apartment_id, check_in, check_out")
+            elif self.district or self.address:
+                if bool(self.check_in) != bool(self.check_out):
+                    raise ValueError(
+                        "check_availability requires both check_in and check_out when dates are provided"
+                    )
+            else:
+                raise ValueError("check_availability requires apartment_id or district/address")
 
         elif self.action == "calculate_price":
             if not self.apartment_id or not self.check_in or not self.check_out or self.guests is None:
@@ -124,6 +138,8 @@ class AgentDecision(BaseModel):
         if self.action == "check_availability":
             return {
                 "apartment_id": self.apartment_id,
+                "district": self.district,
+                "address": self.address,
                 "check_in": self.check_in.isoformat() if self.check_in else None,
                 "check_out": self.check_out.isoformat() if self.check_out else None,
                 "guests": self.guests,
@@ -146,6 +162,8 @@ class AgentDecision(BaseModel):
                 "phone": self.phone,
                 "preferred_contact": self.preferred_contact,
                 "apartment_id": self.apartment_id,
+                "district": self.district,
+                "address": self.address,
                 "check_in": self.check_in.isoformat() if self.check_in else None,
                 "check_out": self.check_out.isoformat() if self.check_out else None,
                 "guests": self.guests,

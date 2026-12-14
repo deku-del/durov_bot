@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Callable
@@ -50,10 +51,20 @@ class RentalTools:
         validated = AgentDecision.model_validate(decision.model_dump())
 
         if validated.action == "check_availability":
-            assert validated.apartment_id and validated.check_in and validated.check_out
-            return await self._check_availability(
-                validated.apartment_id, validated.check_in, validated.check_out, validated.guests
-            )
+            if validated.apartment_id:
+                assert validated.check_in and validated.check_out
+                return await self._check_availability(
+                    validated.apartment_id, validated.check_in, validated.check_out, validated.guests
+                )
+            if validated.district or validated.address:
+                return await self._search_available_by_location(
+                    district=validated.district,
+                    address=validated.address,
+                    check_in=validated.check_in,
+                    check_out=validated.check_out,
+                    guests=validated.guests,
+                )
+            return {"ok": False, "error": "invalid_action_parameters"}
         if validated.action == "calculate_price":
             assert validated.apartment_id and validated.check_in and validated.check_out and validated.guests
             return await self._calculate_price(
@@ -101,10 +112,152 @@ class RentalTools:
             "ok": True,
             "apartment_id": apartment["id"],
             "title": apartment["title"],
+            "district": apartment.get("district"),
+            "address": apartment.get("address"),
             "available": available,
             "check_in": check_in.isoformat(),
             "check_out": check_out.isoformat(),
         }
+
+    async def _search_available_by_location(
+        self,
+        district: str | None,
+        address: str | None,
+        check_in: date | None,
+        check_out: date | None,
+        guests: int | None,
+    ) -> dict[str, Any]:
+        if check_in and self.today_fn and check_in < self.today_fn():
+            return {"ok": False, "error": "check_in_in_the_past"}
+
+        assert self.apartments_repo is not None
+        all_apartments = await maybe_await(self.apartments_repo.get_all())
+
+        matched: list[dict[str, Any]] = []
+        for apt in all_apartments:
+            if district and not self._matches_district(district, str(apt.get("district") or "")):
+                continue
+            if address and not self._matches_address(address, str(apt.get("address") or "")):
+                continue
+            matched.append(apt)
+
+        dates_checked = bool(check_in and check_out)
+        available_apartments: list[dict[str, Any]] = []
+        for apt in matched:
+            if guests is not None and guests > int(apt.get("max_guests") or 0):
+                continue
+            if dates_checked:
+                assert check_in is not None and check_out is not None
+                is_free = await maybe_await(
+                    self.apartments_repo.is_available(apt["id"], check_in, check_out)
+                )
+                if not is_free:
+                    continue
+            available_apartments.append(
+                {
+                    "apartment_id": apt["id"],
+                    "title": apt["title"],
+                    "city": apt.get("city") or "",
+                    "district": apt.get("district") or "",
+                    "address": apt.get("address") or "Адрес уточняется",
+                    "rooms": apt.get("rooms"),
+                    "max_guests": apt.get("max_guests"),
+                    "price_per_night": apt.get("price_per_night"),
+                }
+            )
+
+        return {
+            "ok": True,
+            "search_by": "address" if address and not district else "district",
+            "district": district,
+            "address": address,
+            "check_in": check_in.isoformat() if check_in else None,
+            "check_out": check_out.isoformat() if check_out else None,
+            "dates_checked": dates_checked,
+            "matched_total": len(matched),
+            "apartments": available_apartments,
+        }
+
+    @staticmethod
+    def _stem_ru(token: str) -> str:
+        if len(token) <= 4 or token.isdigit():
+            return token
+        for suffix in ("ого", "его", "ому", "ему", "ыми", "ими", "ая", "яя", "ое", "ее", "ый", "ой", "ий", "ом", "ем", "их", "ых", "ую", "юю"):
+            if token.endswith(suffix) and len(token) - len(suffix) >= 3:
+                return token[: -len(suffix)]
+        if token[-1] in ("а", "у", "е", "ы", "и", "я", "ю") and len(token) >= 5:
+            return token[:-1]
+        return token
+
+    @classmethod
+    def _tokenize_location(cls, text: str) -> list[str]:
+        stop_words = {
+            "район",
+            "району",
+            "районе",
+            "районом",
+            "р-н",
+            "р-не",
+            "город",
+            "городе",
+            "г",
+            "ул",
+            "улица",
+            "улице",
+            "улицу",
+            "пер",
+            "переулок",
+            "переулке",
+            "переулках",
+            "пр",
+            "пр-т",
+            "проспект",
+            "проспекте",
+            "д",
+            "дом",
+            "кв",
+            "квартира",
+            "в",
+            "во",
+            "на",
+            "по",
+            "у",
+        }
+        raw_tokens = re.findall(r"[а-яёa-z0-9]+", text.lower().replace("ё", "е"))
+        return [t for t in raw_tokens if t not in stop_words]
+
+    @classmethod
+    def _matches_district(cls, query: str, target: str) -> bool:
+        if not target:
+            return False
+        q_tokens = cls._tokenize_location(query)
+        t_tokens = cls._tokenize_location(target)
+        if not q_tokens or not t_tokens:
+            return False
+        t_stems = {cls._stem_ru(t) for t in t_tokens}
+        return all(
+            cls._stem_ru(qt) in t_stems or any(qt in tt or tt in qt for tt in t_tokens)
+            for qt in q_tokens
+        )
+
+    @classmethod
+    def _matches_address(cls, query: str, target: str) -> bool:
+        if not target:
+            return False
+        q_tokens = cls._tokenize_location(query)
+        t_tokens = cls._tokenize_location(target)
+        if not q_tokens or not t_tokens:
+            return False
+        t_stems = {cls._stem_ru(t) for t in t_tokens}
+        for qt in q_tokens:
+            if qt.isdigit():
+                if qt not in t_tokens:
+                    return False
+            else:
+                q_stem = cls._stem_ru(qt)
+                if q_stem not in t_stems and not any(qt in tt or tt in qt for tt in t_tokens):
+                    return False
+        return True
 
     async def _calculate_price(
         self,

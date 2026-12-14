@@ -24,6 +24,76 @@ def format_nights(nights: int) -> str:
     return f"{nights} {word}"
 
 
+def format_apartments_reply(data: dict[str, Any]) -> AgentDecision:
+    """Формирует список доступных квартир с адресами по результату поиска по району/адресу."""
+    apartments = data.get("apartments") or []
+    district = data.get("district")
+    address = data.get("address")
+    dates_checked = bool(data.get("dates_checked"))
+    dates_suffix = (
+        f" (на даты {data.get('check_in')} — {data.get('check_out')})"
+        if dates_checked and data.get("check_in") and data.get("check_out")
+        else ""
+    )
+
+    if not apartments:
+        if int(data.get("matched_total") or 0) > 0:
+            return AgentDecision(
+                action="ask_clarification",
+                reply=(
+                    "К сожалению, в выбранном районе или по этому адресу все квартиры заняты на указанные даты. "
+                    "Проверить другой район, другие даты или оставить заявку менеджеру?"
+                ),
+                clarify_questions=["Проверить другой район, другие даты или оставить заявку менеджеру?"],
+                confidence=0.92,
+            )
+        return AgentDecision(
+            action="ask_clarification",
+            reply=(
+                "К сожалению, в указанном районе или по этому адресу пока нет подходящих квартир. "
+                "Уточните другой район или адрес (например: Центральный, Арбат или Невский), "
+                "либо напишите «оставить заявку» — менеджер подберёт вариант вручную."
+            ),
+            clarify_questions=["Какой другой район или адрес проверить?"],
+            missing_parameters=["district", "address"],
+            confidence=0.9,
+        )
+
+    if district and not address:
+        header = f"Доступные квартиры в районе «{district}»{dates_suffix}:"
+    elif address:
+        header = f"Доступные квартиры по адресу «{address}»{dates_suffix}:"
+    else:
+        header = f"Доступные квартиры{dates_suffix}:"
+
+    lines = [header]
+    for apt in apartments:
+        lines.append(
+            f"• {apt.get('apartment_id')} — {apt.get('title')}\n"
+            f"  Адрес: {apt.get('address') or 'Адрес уточняется'} | "
+            f"до {apt.get('max_guests')} гостей | {apt.get('price_per_night')} ₽/ночь"
+        )
+
+    if dates_checked:
+        lines.append(
+            "\nНапишите номер квартиры (например, "
+            f"{apartments[0].get('apartment_id')}), чтобы рассчитать точную стоимость или оставить заявку."
+        )
+        questions = ["Какая квартира из списка вам подходит?"]
+    else:
+        lines.append(
+            "\nНапишите номер квартиры и даты заезда/выезда, чтобы проверить доступность на ваши числа и рассчитать стоимость."
+        )
+        questions = ["Какая квартира и на какие даты вас интересует?"]
+
+    return AgentDecision(
+        action="ask_clarification",
+        reply="\n".join(lines),
+        clarify_questions=questions,
+        confidence=0.95,
+    )
+
+
 class MockAgent:
     """Формирует структурированные решения AgentDecision по правилам сценариев ТЗ."""
 
@@ -126,6 +196,8 @@ class MockAgent:
                 action="create_lead",
                 summary=f"Заявка пользователя: {text[:180]}",
                 apartment_id=self._extract_apartment_id(q) or last_params.get("apartment_id"),
+                district=self._extract_district(q) or last_params.get("district"),
+                address=self._extract_address(q) or last_params.get("address"),
                 phone=phone_match.group(1).strip() if phone_match else last_params.get("phone"),
                 confidence=0.9,
             )
@@ -240,11 +312,78 @@ class MockAgent:
                 confidence=0.95,
             )
 
-        # 8. Если не хватает данных — уточняем только то, что ещё неизвестно, сохраняя город/квартиру/даты/бюджет.
+        # 8. Если не хватает данных — при подборе уточняем район или адрес и показываем доступные квартиры.
         city = self._extract_city(q) or self._city_from_notes(last_params.get("notes"))
         notes_val = f"Город: {city}" if city else last_params.get("notes")
+        new_district = self._extract_district(q)
+        new_address = self._extract_address(q)
+        district = new_district or (None if new_address else last_params.get("district"))
+        address = new_address or (None if new_district else last_params.get("address"))
+        new_dates = self._extract_dates_hint(q, {})
         budget = self._extract_budget(q, expect_budget=("бюджет" in last_reply or "цену за ночь" in last_reply)) or last_params.get("budget_per_night")
         budget_skipped = bool(re.search(r"\b(не важно|неважно|без разницы|любой|любая|без бюджета|не хочу)\b", q))
+        location_skipped = bool(
+            re.search(r"\b(любой район|без разницы|не важно|неважно|любой адрес)\b", q)
+        )
+
+        # Если пользователь выбрал район или адрес (или обновил даты/гостей при выбранном районе) — показываем все доступные квартиры с адресами.
+        if (district or address) and (
+            new_district is not None
+            or new_address is not None
+            or new_dates is not None
+            or "доступные квартиры" not in last_reply
+        ):
+            return AgentDecision(
+                action="check_availability",
+                district=district,
+                address=address,
+                check_in=dates[0] if dates else None,
+                check_out=dates[1] if dates else None,
+                guests=guests,
+                notes=notes_val,
+                confidence=0.95,
+            )
+
+        # Если при подборе не указаны ни квартира, ни район/адрес (и пользователь не отказался от уточнения района) — уточняем район или адрес.
+        if not apt_id and not district and not address and not location_skipped:
+            missing_loc: list[str] = ["district", "address"]
+            if not dates:
+                missing_loc.extend(["check_in", "check_out"])
+            if city and dates:
+                reply = (
+                    f"Город {city} и даты с {dates[0].isoformat()} по {dates[1].isoformat()} записал. "
+                    "Уточните, пожалуйста, какой район или адрес вас интересует (например: Центральный, Арбат или Невский) — "
+                    "покажу все доступные квартиры с адресами."
+                )
+            elif city:
+                reply = (
+                    f"Город {city} записал. Подскажите, пожалуйста, какой район или адрес вас интересует "
+                    "(например: Центральный, Арбат или Невский), и при желании даты заезда/выезда?"
+                )
+            elif dates:
+                reply = (
+                    f"Даты с {dates[0].isoformat()} по {dates[1].isoformat()} записал. "
+                    "Подскажите, пожалуйста, какой район или адрес вас интересует (например: Центральный, Арбат или Невский), "
+                    "или номер конкретной квартиры (apt-01, apt-02, apt-03)?"
+                )
+            else:
+                reply = (
+                    "С радостью помогу подобрать квартиру! Уточните, пожалуйста, какой район или адрес вас интересует "
+                    "(например: Центральный, Арбат, Невский или конкретная улица), а также даты и количество гостей.\n"
+                    "Если знаете номер квартиры — напишите его (например, apt-01)."
+                )
+            return AgentDecision(
+                action="ask_clarification",
+                reply=reply,
+                clarify_questions=["Какой район или адрес вас интересует?"],
+                missing_parameters=missing_loc,  # type: ignore[arg-type]
+                apartment_id=apt_id,
+                check_in=dates[0] if dates else None,
+                check_out=dates[1] if dates else None,
+                guests=guests,
+                notes=notes_val,
+                confidence=0.55,
+            )
 
         if city and dates and not apt_id:
             if guests:
@@ -257,6 +396,8 @@ class MockAgent:
                         ),
                         clarify_questions=["Какой ориентировочный бюджет за ночь?"],
                         missing_parameters=["budget_per_night"],
+                        district=district,
+                        address=address,
                         check_in=dates[0],
                         check_out=dates[1],
                         guests=guests,
@@ -268,6 +409,8 @@ class MockAgent:
                 return AgentDecision(
                     action="create_lead",
                     summary=f"Подбор квартиры: город {city}, с {dates[0].isoformat()} по {dates[1].isoformat()}, гостей: {guests}{budget_text}",
+                    district=district,
+                    address=address,
                     check_in=dates[0],
                     check_out=dates[1],
                     guests=guests,
@@ -280,6 +423,8 @@ class MockAgent:
                 reply=f"Город {city} и даты с {dates[0].isoformat()} по {dates[1].isoformat()} записал. Подскажите, сколько будет гостей, чтобы передать заявку менеджеру?",
                 clarify_questions=["Сколько будет гостей?"],
                 missing_parameters=["guests"],
+                district=district,
+                address=address,
                 check_in=dates[0],
                 check_out=dates[1],
                 budget_per_night=budget,
@@ -299,26 +444,27 @@ class MockAgent:
         elif dates and not apt_id:
             reply = (
                 f"Даты с {dates[0].isoformat()} по {dates[1].isoformat()} записал. "
-                "Подскажите, в каком городе ищете жильё (для заявки менеджеру) или номер конкретной квартиры (apt-01, apt-02, apt-03)?"
+                "Подскажите, в каком районе, по какому адресу или какую конкретную квартиру (apt-01 — apt-06) проверить?"
             )
-            clarify = ["В каком городе ищете квартиру или какой её номер?"]
+            clarify = ["Какой район, адрес или номер квартиры вас интересует?"]
         elif city and not dates:
             reply = f"Город {city} записал. Подскажите, пожалуйста, даты заезда и выезда и количество гостей (например: с 10 по 14 июня для 2 гостей)."
             clarify = ["На какие даты и для скольких гостей ищете квартиру?"]
         else:
             reply = (
-                "С радостью помогу! Подскажите, пожалуйста, город, даты заезда и выезда и количество гостей "
-                "(например: Москва, с 10 по 14 июня, 2 гостя).\n"
-                "Если хотите проверить конкретный вариант — напишите его номер (apt-01, apt-02 или apt-03) и даты."
+                "С радостью помогу! Подскажите, пожалуйста, район или адрес, даты заезда и выезда и количество гостей "
+                "(например: район Арбат, с 10 по 14 июня, 2 гостя)."
             )
-            clarify = ["Какой город, даты и количество гостей вас интересуют?"]
+            clarify = ["Какой район или адрес, даты и количество гостей вас интересуют?"]
 
         return AgentDecision(
             action="ask_clarification",
             reply=reply,
             clarify_questions=clarify,
-            missing_parameters=missing,
+            missing_parameters=missing,  # type: ignore[arg-type]
             apartment_id=apt_id,
+            district=district,
+            address=address,
             check_in=dates[0] if dates else None,
             check_out=dates[1] if dates else None,
             guests=guests,
@@ -347,10 +493,13 @@ class MockAgent:
             )
 
         if action_name == "check_availability":
+            if "apartments" in data:
+                return format_apartments_reply(data)
             if data.get("available"):
+                addr_text = f" (адрес: {data['address']})" if data.get("address") else ""
                 return AgentDecision(
                     action="ask_clarification",
-                    reply=f"Квартира {data.get('apartment_id')} доступна с {data.get('check_in')} по {data.get('check_out')}. Рассчитать полную стоимость?",
+                    reply=f"Квартира {data.get('apartment_id')}{addr_text} доступна с {data.get('check_in')} по {data.get('check_out')}. Рассчитать полную стоимость?",
                     clarify_questions=["Рассчитать полную стоимость проживания?"],
                     confidence=0.95,
                 )
@@ -462,6 +611,58 @@ class MockAgent:
             candidate = m.group(1)
             if candidate not in ("квартире", "квартиру", "центре", "июне", "июле", "марте", "мае", "апреле"):
                 return candidate.capitalize()
+        return None
+
+    @staticmethod
+    def _extract_district(text: str) -> str | None:
+        normalized = text.lower().replace("ё", "е")
+        if re.search(r"\b(?:ул\.?|улиц[аеу]|д\.?|дом)\s*арбат|\bарбат\s*,?\s*(?:д\.?)?\s*\d", normalized):
+            return None
+        if re.search(r"\bневск(?:ий|ом|ого)?\s+проспект", normalized):
+            return None
+
+        known = {
+            "центральн": "Центральный",
+            "в центре": "Центральный",
+            "арбат": "Арбат",
+            "невск": "Невский",
+        }
+        for stem, title in known.items():
+            if stem in normalized:
+                return title
+
+        m = re.search(r"(?:в\s+районе|район|р-н|р-не)\s+([а-яa-z0-9\-]{3,30})", normalized)
+        if m:
+            candidate = m.group(1)
+            if candidate not in ("не", "или", "подскажите", "какой"):
+                return candidate.capitalize()
+        m_rev = re.search(r"\bв\s+([а-я\-]{4,25})\s+район[еау]?\b", normalized)
+        if m_rev:
+            return m_rev.group(1).capitalize()
+        return None
+
+    @staticmethod
+    def _extract_address(text: str) -> str | None:
+        normalized = text.lower().replace("ё", "е")
+        m = re.search(
+            r"(?:по\s+адресу|адрес\s*[:\-]?|улиц[аеу]|ул\.?|переул(?:ок|ке)|пер\.?|проспект(?:е)?|пр-т\.?)\s+([а-яa-z0-9\s.,\-]{3,60})",
+            normalized,
+        )
+        if m:
+            addr = re.split(r"\s+(?:с\s+\d|на\s+\d|для\s+\d|до\s+\d)\b", m.group(1))[0].strip(" ,.;:")
+            if addr and addr not in ("или", "район", "подскажите", "какой"):
+                return addr
+        for street_pat in (
+            r"\b(тверск[а-я]*)\b",
+            r"\b(петровка|петровке)\b",
+            r"\b(староконюшен[а-я]*)\b",
+            r"\b(восстания)\b",
+            r"\b(невский\s+проспект[а-я\d\s.,]*)\b",
+            r"\b(арбат\s*,?\s*(?:д\.?)?\s*\d+)\b",
+        ):
+            sm = re.search(street_pat, normalized)
+            if sm:
+                return sm.group(1).strip(" ,.;:")
         return None
 
     @staticmethod

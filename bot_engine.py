@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import ValidationError
 
 from llm_clients import LLMClientProtocol
-from mock_agent import MockAgent, format_nights
+from mock_agent import MockAgent, format_apartments_reply, format_nights
 from prompt import SYSTEM_PROMPT
 from schemas import CONTEXT_PARAMETER_KEYS, TOOL_ACTIONS, AgentDecision
 from storage import InMemorySessionStore, SessionStore, maybe_await
@@ -331,11 +331,14 @@ class ZoanEngine:
         if not data.get("ok"):
             return None
         if action == "check_availability":
+            if "apartments" in data:
+                return format_apartments_reply(data)
             if data.get("available"):
+                addr_text = f" (адрес: {data['address']})" if data.get("address") else ""
                 return AgentDecision(
                     action="ask_clarification",
                     reply=(
-                        f"Отличные новости! Квартира {data.get('title') or data.get('apartment_id')} свободна "
+                        f"Отличные новости! Квартира {data.get('title') or data.get('apartment_id')}{addr_text} свободна "
                         f"с {data.get('check_in')} по {data.get('check_out')}. "
                         "Хотите рассчитать полную стоимость? Например, напишите: «Рассчитай стоимость для 2 гостей»."
                     ),
