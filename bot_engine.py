@@ -66,11 +66,13 @@ class HandoverEvent:
 class UserSession:
     messages: list[dict[str, str]] = field(default_factory=list)
     last_parameters: dict[str, Any] = field(default_factory=dict)
+    clarification_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "messages": self.messages,
             "last_parameters": self.last_parameters,
+            "clarification_count": self.clarification_count,
         }
 
     @classmethod
@@ -78,6 +80,7 @@ class UserSession:
         return cls(
             messages=list(data.get("messages") or []),
             last_parameters=dict(data.get("last_parameters") or {}),
+            clarification_count=int(data.get("clarification_count") or 0),
         )
 
 
@@ -90,6 +93,7 @@ class ZoanEngine:
         tools: RentalTools,
         max_history: int = 20,
         max_tool_steps: int = 10,
+        max_clarification_steps: int = 10,
         timezone_name: str = "Europe/Moscow",
         today_fn: Callable[[], date] | None = None,
         session_store: SessionStore | None = None,
@@ -101,6 +105,7 @@ class ZoanEngine:
         self._tools = tools
         self._max_history = max_history
         self._max_tool_steps = max_tool_steps
+        self._max_clarification_steps = max_clarification_steps
         self._timezone_name = timezone_name
         self._today_fn = today_fn
         self._session_store: SessionStore = session_store or InMemorySessionStore()
@@ -208,6 +213,32 @@ class ZoanEngine:
                     )
 
                 if decision.action == "ask_clarification":
+                    session.clarification_count += 1
+                    if session.clarification_count > self._max_clarification_steps:
+                        escalation = AgentDecision(
+                            action="escalate",
+                            needs_human=True,
+                            reason="Превышен лимит уточнений",
+                            summary=(
+                                f"Превышен лимит уточняющих вопросов ({self._max_clarification_steps}) "
+                                f"при обработке запроса: {safe_text[:150]}"
+                            ),
+                            reply=(
+                                "Похоже, мне не удалось собрать все нужные детали автоматически. "
+                                "Передаю ваш запрос менеджеру — он поможет вам в ближайшее время."
+                            ),
+                        )
+                        handover = pending_handover or await self._build_handover_event(
+                            "step_limit",
+                            user_id,
+                            escalation,
+                            session,
+                        )
+                        session.messages.append({"role": "assistant", "content": self._compact_decision_json(escalation)})
+                        self._trim_history(session)
+                        await self._save_session(user_id, session)
+                        return escalation, handover
+
                     session.messages.append({"role": "assistant", "content": self._compact_decision_json(decision)})
                     self._trim_history(session)
                     await self._save_session(user_id, session)

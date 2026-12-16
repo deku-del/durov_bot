@@ -13,6 +13,7 @@ from aiogram.filters import Command
 from dotenv import load_dotenv
 
 from bot_engine import ZoanEngine, current_date_in_timezone
+from debounce import MessageDebouncer
 from handover import (
     ManagerRelay,
     format_client_label,
@@ -47,6 +48,7 @@ async def main() -> None:
     use_mock_agent = os.getenv("USE_MOCK_AGENT", "false").strip().lower() == "true"
     use_postgres = os.getenv("USE_POSTGRES", "false").strip().lower() == "true"
     user_timezone = os.getenv("USER_TIMEZONE", "Europe/Moscow")
+    debounce_seconds = float(os.getenv("MESSAGE_DEBOUNCE_SECONDS", "2.0"))
     manager_chat_id = parse_manager_chat_id(os.getenv("MANAGER_CHAT_ID"))
     if manager_chat_id is None:
         logger.warning("MANAGER_CHAT_ID не задан — уведомления менеджеру и ручной чат отключены.")
@@ -332,26 +334,17 @@ async def main() -> None:
                 "Не удалось доставить сообщение менеджеру. Попробуйте позже или напишите /reset."
             )
 
-    @dp.message()
-    async def handle_message(message: types.Message) -> None:
-        if not message.from_user:
-            return
-        if _is_manager_chat(message):
-            await _handle_manager_message(message)
-            return
-
-        client_id = str(message.from_user.id)
+    async def _process_client_message(
+        client_id: str,
+        combined_text: str,
+        message: types.Message,
+    ) -> None:
         if await relay.is_handed_over(client_id):
-            await _relay_client_to_manager(message)
-            return
-
-        if not message.text:
-            await message.answer("Пожалуйста, напишите ваш запрос текстовым сообщением.")
             return
 
         await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
         try:
-            decision, handover_event = await engine.handle_message_with_handover(client_id, message.text)
+            decision, handover_event = await engine.handle_message_with_handover(client_id, combined_text)
             reply_text = decision.reply.strip()
             if not reply_text and decision.clarify_questions:
                 reply_text = "\n".join(decision.clarify_questions)
@@ -380,10 +373,35 @@ async def main() -> None:
             logger.exception("Ошибка обработки сообщения")
             await message.answer("Произошла ошибка. Попробуйте позже или напишите /reset")
 
+    debouncer: MessageDebouncer[types.Message] = MessageDebouncer(
+        delay_seconds=debounce_seconds,
+        on_flush=_process_client_message,
+    )
+
+    @dp.message()
+    async def handle_message(message: types.Message) -> None:
+        if not message.from_user:
+            return
+        if _is_manager_chat(message):
+            await _handle_manager_message(message)
+            return
+
+        client_id = str(message.from_user.id)
+        if await relay.is_handed_over(client_id):
+            await _relay_client_to_manager(message)
+            return
+
+        if not message.text:
+            await message.answer("Пожалуйста, напишите ваш запрос текстовым сообщением.")
+            return
+
+        await debouncer.add_message(client_id, message.text, message)
+
     logger.info("Бот запущен")
     try:
         await dp.start_polling(bot)
     finally:
+        await debouncer.close()
         if storage is not None:
             await storage.close()
 
