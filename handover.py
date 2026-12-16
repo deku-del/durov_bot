@@ -99,6 +99,14 @@ def format_manager_handover_message(event: HandoverEvent, client_label: str) -> 
         if event.lead_id:
             lines.append(f"ID заявки: {event.lead_id}")
 
+    elif event.kind == "model_error":
+        lines.append(f"Пользователь {client_label} — модель перестала отвечать.")
+        if event.summary:
+            lines.append(f"Последний запрос: {event.summary}")
+        _append_common_context(lines, event, include_apartment=True)
+        if event.ticket_id:
+            lines.append(f"ID обращения: {event.ticket_id}")
+
     elif event.kind == "step_limit":
         lines.append(f"Пользователь {client_label} не нашёл точной информации (достиг лимита шагов).")
         if event.summary:

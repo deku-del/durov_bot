@@ -104,7 +104,7 @@ class MistralClient:
 
     async def complete(self, messages: list[dict[str, str]]) -> str:
         """Отправляет сообщения в Mistral AI API и возвращает JSON-строку."""
-        import httpx
+        import aiohttp
 
         payload = {
             "model": self._model,
@@ -119,19 +119,20 @@ class MistralClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
-                response = await client.post(
+            timeout = aiohttp.ClientTimeout(total=self._timeout_seconds)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
                     f"{self._base_url}/chat/completions",
                     json=payload,
                     headers=headers,
-                )
-                response.raise_for_status()
-                data = response.json()
+                ) as response:
+                    response.raise_for_status()
+                    data = await response.json()
             choices = data.get("choices") or []
             if not choices:
                 return ""
             return choices[0].get("message", {}).get("content") or ""
-        except httpx.TimeoutException:
+        except TimeoutError:
             logger.error("Таймаут Mistral AI API (%s сек)", self._timeout_seconds)
             return ""
         except Exception as exc:

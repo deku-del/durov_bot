@@ -34,7 +34,7 @@ def current_date_in_timezone(timezone_name: str = "Europe/Moscow") -> date:
         return datetime.now(timezone.utc).date()
 
 
-HandoverKind = Literal["lead", "user_request", "step_limit"]
+HandoverKind = Literal["lead", "user_request", "step_limit", "model_error"]
 
 
 @dataclass(slots=True)
@@ -164,16 +164,23 @@ class ZoanEngine:
             for _ in range(self._max_tool_steps):
                 decision = await self._ask_llm(session)
                 if decision is None:
-                    await self._save_session(user_id, session)
-                    return (
-                        AgentDecision(
-                            action="ask_clarification",
-                            reply="Извините, произошла временная ошибка. Попробуйте повторить запрос чуть позже.",
-                            clarify_questions=["Повторите, пожалуйста, ваш запрос."],
-                            confidence=0.0,
-                        ),
-                        pending_handover,
+                    escalation = AgentDecision(
+                        action="escalate",
+                        needs_human=True,
+                        reason="Временная ошибка ИИ",
+                        summary=f"Временная ошибка при обращении к ИИ для запроса: {safe_text[:150]}",
+                        reply="Извините, произошла временная ошибка. Попробуйте повторить запрос чуть позже.",
+                        clarify_questions=["Повторите, пожалуйста, ваш запрос."],
+                        confidence=0.0,
                     )
+                    handover = pending_handover or await self._build_handover_event(
+                        "model_error",
+                        user_id,
+                        escalation,
+                        session,
+                    )
+                    await self._save_session(user_id, session)
+                    return escalation, handover
 
                 session.last_parameters = self._merge_parameters(
                     session.last_parameters,
