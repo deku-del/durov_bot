@@ -83,6 +83,62 @@ class GeminiClient:
             return ""
 
 
+class MistralClient:
+    """Асинхронный клиент Mistral AI API (через httpx)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "mistral-small-latest",
+        temperature: float = 0.2,
+        timeout_seconds: float = 15.0,
+        max_output_tokens: int = 600,
+        base_url: str = "https://api.mistral.ai/v1",
+    ) -> None:
+        self._api_key = api_key
+        self._model = model
+        self._temperature = temperature
+        self._timeout_seconds = timeout_seconds
+        self._max_output_tokens = max_output_tokens
+        self._base_url = base_url.rstrip("/")
+
+    async def complete(self, messages: list[dict[str, str]]) -> str:
+        """Отправляет сообщения в Mistral AI API и возвращает JSON-строку."""
+        import httpx
+
+        payload = {
+            "model": self._model,
+            "messages": messages,
+            "temperature": self._temperature,
+            "max_tokens": self._max_output_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+                response = await client.post(
+                    f"{self._base_url}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                )
+                response.raise_for_status()
+                data = response.json()
+            choices = data.get("choices") or []
+            if not choices:
+                return ""
+            return choices[0].get("message", {}).get("content") or ""
+        except httpx.TimeoutException:
+            logger.error("Таймаут Mistral AI API (%s сек)", self._timeout_seconds)
+            return ""
+        except Exception as exc:
+            logger.error("Ошибка Mistral AI API: %s", exc)
+            return ""
+
+
 class MockLLMClient:
     """Заглушка для режима USE_MOCK_AGENT=true (когда решения формирует MockAgent)."""
 

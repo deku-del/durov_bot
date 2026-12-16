@@ -20,7 +20,7 @@ from handover import (
     format_manager_handover_message,
     parse_manager_chat_id,
 )
-from llm_clients import GeminiClient, LLMClientProtocol, MockLLMClient
+from llm_clients import GeminiClient, LLMClientProtocol, MistralClient, MockLLMClient
 from storage import (
     InMemoryApartmentRepository,
     InMemoryFaqRepository,
@@ -94,16 +94,33 @@ async def main() -> None:
         logger.info("Запуск в режиме MockAgent (без внешней LLM)")
         llm_client: LLMClientProtocol = MockLLMClient()
     else:
-        gemini_key = os.getenv("GEMINI_API_KEY", "")
-        if not gemini_key or gemini_key == "your_gemini_api_key_here":
+        llm_provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+        if llm_provider == "mistral":
+            mistral_key = os.getenv("MISTRAL_API_KEY", "")
+            if not mistral_key or mistral_key == "your_mistral_api_key_here":
+                raise ValueError(
+                    "MISTRAL_API_KEY не задан в .env! "
+                    "Получите ключ на https://console.mistral.ai/ "
+                    "или переключите LLM_PROVIDER=gemini / USE_MOCK_AGENT=true."
+                )
+            model_name = os.getenv("MISTRAL_MODEL", "mistral-small-latest")
+            logger.info("Запуск с Mistral AI API (%s)", model_name)
+            llm_client = MistralClient(api_key=mistral_key, model=model_name)
+        elif llm_provider == "gemini":
+            gemini_key = os.getenv("GEMINI_API_KEY", "")
+            if not gemini_key or gemini_key == "your_gemini_api_key_here":
+                raise ValueError(
+                    "GEMINI_API_KEY не задан в .env! "
+                    "Получите ключ на https://aistudio.google.com/app/apikey "
+                    "или установите USE_MOCK_AGENT=true для работы без LLM."
+                )
+            model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+            logger.info("Запуск с нативным Google Gemini API (%s)", model_name)
+            llm_client = GeminiClient(api_key=gemini_key, model=model_name)
+        else:
             raise ValueError(
-                "GEMINI_API_KEY не задан в .env! "
-                "Получите ключ на https://aistudio.google.com/app/apikey "
-                "или установите USE_MOCK_AGENT=true для работы без LLM."
+                f"Неизвестный LLM_PROVIDER: {llm_provider!r}. Допустимые значения: gemini, mistral."
             )
-        model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-        logger.info("Запуск с нативным Google Gemini API (%s)", model_name)
-        llm_client = GeminiClient(api_key=gemini_key, model=model_name)
 
     engine = ZoanEngine(
         llm=llm_client,
