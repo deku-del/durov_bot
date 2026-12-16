@@ -556,6 +556,54 @@ class TestZoanEngineStress(unittest.IsolatedAsyncioTestCase):
         self.assertIn("занята", decision.reply)
         self.assertNotIn("Залог", decision.reply)
 
+    async def test_hold_dates_on_lead_blocks_overlapping_booking(self) -> None:
+        tools = RentalTools(today_fn=lambda: date(2026, 12, 6), hold_dates_on_lead=True)
+        lead_res = await tools.aexecute(
+            AgentDecision.model_validate(
+                {
+                    "action": "create_lead",
+                    "summary": "Бронь apt-01 с 10 по 13 июня",
+                    "apartment_id": "apt-01",
+                    "check_in": "2027-06-10",
+                    "check_out": "2027-06-13",
+                    "guests": 2,
+                }
+            ),
+            user_id=777,
+        )
+        self.assertTrue(lead_res["ok"])
+        self.assertTrue(lead_res.get("dates_held"))
+
+        avail = await tools.aexecute(
+            AgentDecision.model_validate(
+                {
+                    "action": "check_availability",
+                    "apartment_id": "apt-01",
+                    "check_in": "2027-06-11",
+                    "check_out": "2027-06-12",
+                }
+            ),
+            user_id=778,
+        )
+        self.assertTrue(avail["ok"])
+        self.assertFalse(avail["available"])
+
+        conflict_lead = await tools.aexecute(
+            AgentDecision.model_validate(
+                {
+                    "action": "create_lead",
+                    "summary": "Повторная бронь apt-01",
+                    "apartment_id": "apt-01",
+                    "check_in": "2027-06-11",
+                    "check_out": "2027-06-14",
+                    "guests": 2,
+                }
+            ),
+            user_id=779,
+        )
+        self.assertFalse(conflict_lead["ok"])
+        self.assertEqual(conflict_lead["error"], "booking_date_conflict")
+
     def test_current_date_in_timezone_works(self) -> None:
         self.assertIsInstance(current_date_in_timezone("Europe/Moscow"), date)
         self.assertIsInstance(current_date_in_timezone("Invalid/Zone"), date)

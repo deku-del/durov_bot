@@ -32,6 +32,7 @@ class RentalTools:
     leads_repo: LeadRepository | None = None
     escalations_repo: EscalationRepository | None = None
     today_fn: Callable[[], date] | None = None
+    hold_dates_on_lead: bool = False
     leads: list[dict[str, Any]] = field(default_factory=list)
     escalations: list[dict[str, Any]] = field(default_factory=list)
 
@@ -97,7 +98,7 @@ class RentalTools:
         available = await maybe_await(
             self.apartments_repo.is_available(apartment["id"], check_in, check_out)
         )
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "apartment_id": apartment["id"],
             "title": apartment["title"],
@@ -105,6 +106,13 @@ class RentalTools:
             "check_in": check_in.isoformat(),
             "check_out": check_out.isoformat(),
         }
+        if not available and hasattr(self.apartments_repo, "get_next_booking"):
+            next_booking = await maybe_await(self.apartments_repo.get_next_booking(apartment["id"]))
+            if next_booking:
+                result["booked_from"] = next_booking["date_from"].isoformat()
+                result["booked_until"] = next_booking["date_to"].isoformat()
+                result["booking_kind"] = next_booking["kind"]
+        return result
 
     async def _calculate_price(
         self,
@@ -189,6 +197,32 @@ class RentalTools:
         return {"ok": True, "found": False, "message": "Ответ по данному вопросу не найден в FAQ."}
 
     async def _create_lead(self, decision: AgentDecision, user_id: int | str | None) -> dict[str, Any]:
+        booking_id: int | None = None
+        if (
+            self.hold_dates_on_lead
+            and decision.apartment_id
+            and decision.check_in
+            and decision.check_out
+            and hasattr(self.apartments_repo, "add_booking")
+        ):
+            assert self.apartments_repo is not None
+            booking_res = await maybe_await(
+                self.apartments_repo.add_booking(
+                    decision.apartment_id,
+                    decision.check_in,
+                    decision.check_out,
+                    kind="booked",
+                    comment=f"Заявка от пользователя {user_id or 'unknown'}",
+                )
+            )
+            if not booking_res.get("ok"):
+                return {
+                    "ok": False,
+                    "error": booking_res.get("error", "booking_date_conflict"),
+                    "message": booking_res.get("message", "Выбранные даты уже заняты."),
+                }
+            booking_id = booking_res.get("booking_id")
+
         lead_data = {
             "user_id": str(user_id) if user_id is not None else "unknown",
             "summary": decision.summary,
@@ -204,8 +238,12 @@ class RentalTools:
         }
         assert self.leads_repo is not None
         lead_id = await maybe_await(self.leads_repo.create(lead_data))
-        logger.info("Создана заявка %s для пользователя %s", lead_id, user_id)
-        return {"ok": True, "lead_id": lead_id}
+        logger.info("Создана заявка %s для пользователя %s (booking_id=%s)", lead_id, user_id, booking_id)
+        result: dict[str, Any] = {"ok": True, "lead_id": lead_id}
+        if booking_id is not None:
+            result["booking_id"] = booking_id
+            result["dates_held"] = True
+        return result
 
     async def _escalate(self, decision: AgentDecision, user_id: int | str | None) -> dict[str, Any]:
         esc_data = {
@@ -218,3 +256,78 @@ class RentalTools:
         ticket_id = await maybe_await(self.escalations_repo.create(esc_data))
         logger.warning("Эскалация %s для пользователя %s: %s", ticket_id, user_id, decision.reason)
         return {"ok": True, "ticket_id": ticket_id}
+
+    async def find_available_apartments(
+        self,
+        check_in: date,
+        check_out: date,
+        district: str | None = None,
+        max_price: int | None = None,
+    ) -> dict[str, Any]:
+        """Подбирает свободные квартиры на [check_in, check_out) без раскрытия внутренних дат заглушек."""
+        if check_out <= check_in:
+            return {"ok": False, "error": "invalid_dates"}
+        assert self.apartments_repo is not None
+        if not hasattr(self.apartments_repo, "find_available"):
+            return {"ok": False, "error": "search_not_supported"}
+        items = await maybe_await(
+            self.apartments_repo.find_available(check_in, check_out, district=district, max_price=max_price)
+        )
+        return {"ok": True, "apartments": items, "count": len(items)}
+
+    async def get_apartment_booked_until(self, apartment_id: str) -> dict[str, Any]:
+        """Возвращает ближайший интервал занятости (date_to > CURRENT_DATE) для прямого вопроса."""
+        assert self.apartments_repo is not None
+        apt = await maybe_await(self.apartments_repo.get_by_id(apartment_id))
+        if not apt:
+            return {"ok": False, "error": "apartment_not_found"}
+        if not hasattr(self.apartments_repo, "get_next_booking"):
+            return {"ok": True, "apartment_id": apt["id"], "booked": False}
+        nxt = await maybe_await(self.apartments_repo.get_next_booking(apt["id"]))
+        if not nxt:
+            return {"ok": True, "apartment_id": apt["id"], "booked": False}
+        return {
+            "ok": True,
+            "apartment_id": apt["id"],
+            "booked": True,
+            "date_from": nxt["date_from"].isoformat(),
+            "date_to": nxt["date_to"].isoformat(),
+            "kind": nxt["kind"],
+        }
+
+    async def add_booking_stub(
+        self,
+        apartment_id: str,
+        date_from: date,
+        date_to: date,
+        kind: str = "stub",
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        """Добавляет заглушку/бронь в календарь с обработкой конфликта дат (23P01)."""
+        assert self.apartments_repo is not None
+        if not hasattr(self.apartments_repo, "add_booking"):
+            return {"ok": False, "error": "booking_write_not_supported"}
+        return await maybe_await(
+            self.apartments_repo.add_booking(apartment_id, date_from, date_to, kind=kind, comment=comment)
+        )
+
+    async def remove_booking_stub(
+        self,
+        booking_id: int | None = None,
+        apartment_id: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
+    ) -> dict[str, Any]:
+        """Удаляет заглушку/бронь из календаря."""
+        assert self.apartments_repo is not None
+        if not hasattr(self.apartments_repo, "remove_booking"):
+            return {"ok": False, "error": "booking_write_not_supported"}
+        removed = await maybe_await(
+            self.apartments_repo.remove_booking(
+                booking_id=booking_id,
+                apartment_id=apartment_id,
+                date_from=date_from,
+                date_to=date_to,
+            )
+        )
+        return {"ok": True, "removed": removed}
