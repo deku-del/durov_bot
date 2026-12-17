@@ -8,10 +8,16 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Awaitable, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Awaitable, Protocol, TypeVar
 from uuid import uuid4
 
-import asyncpg
+if TYPE_CHECKING:
+    import asyncpg
+else:
+    try:
+        import asyncpg
+    except ImportError:  # pragma: no cover
+        asyncpg = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +81,7 @@ DEFAULT_APARTMENTS_DATA: tuple[dict[str, Any], ...] = (
         "title": "Уютная студия в центре",
         "city": "Москва",
         "district": "Центральный",
+        "address": "г. Москва, ул. Тверская, д. 12, кв. 45",
         "rooms": 1,
         "max_guests": 2,
         "price_per_night": 3500,
@@ -90,6 +97,7 @@ DEFAULT_APARTMENTS_DATA: tuple[dict[str, Any], ...] = (
         "title": "Просторная двушка",
         "city": "Москва",
         "district": "Арбат",
+        "address": "г. Москва, ул. Арбат, д. 24, кв. 10",
         "rooms": 2,
         "max_guests": 4,
         "price_per_night": 5500,
@@ -105,6 +113,7 @@ DEFAULT_APARTMENTS_DATA: tuple[dict[str, Any], ...] = (
         "title": "Лофт с видом на город",
         "city": "Санкт-Петербург",
         "district": "Невский",
+        "address": "г. Санкт-Петербург, Невский проспект, д. 85, кв. 14",
         "rooms": 1,
         "max_guests": 3,
         "price_per_night": 4500,
@@ -113,6 +122,54 @@ DEFAULT_APARTMENTS_DATA: tuple[dict[str, Any], ...] = (
         "rating": 4.7,
         "amenities": ["wifi", "кухня", "лифт"],
         "description": "Стильный лофт в центре Петербурга. Без вечеринок и курения.",
+        "booked_ranges": (),
+    },
+    {
+        "id": "apt-04",
+        "title": "Светлая двушка на Петровке",
+        "city": "Москва",
+        "district": "Центральный",
+        "address": "г. Москва, ул. Петровка, д. 19, кв. 8",
+        "rooms": 2,
+        "max_guests": 4,
+        "price_per_night": 4800,
+        "cleaning_fee": 700,
+        "deposit": 7000,
+        "rating": 4.85,
+        "amenities": ["wifi", "кухня", "кондиционер", "лифт"],
+        "description": "Просторная квартира рядом с Большим театром. Заезд с 14:00, выезд до 12:00.",
+        "booked_ranges": (),
+    },
+    {
+        "id": "apt-05",
+        "title": "Тихая студия в переулках Арбата",
+        "city": "Москва",
+        "district": "Арбат",
+        "address": "г. Москва, Староконюшенный пер., д. 5, кв. 12",
+        "rooms": 1,
+        "max_guests": 3,
+        "price_per_night": 4200,
+        "cleaning_fee": 600,
+        "deposit": 6000,
+        "rating": 4.75,
+        "amenities": ["wifi", "кухня", "стиральная машина"],
+        "description": "Уютная квартира в тихом переулке рядом со станцией Арбатская. Заезд с 14:00, выезд до 12:00.",
+        "booked_ranges": (),
+    },
+    {
+        "id": "apt-06",
+        "title": "Двушка у Московского вокзала",
+        "city": "Санкт-Петербург",
+        "district": "Невский",
+        "address": "г. Санкт-Петербург, ул. Восстания, д. 18, кв. 7",
+        "rooms": 2,
+        "max_guests": 4,
+        "price_per_night": 5200,
+        "cleaning_fee": 700,
+        "deposit": 8000,
+        "rating": 4.8,
+        "amenities": ["wifi", "кухня", "посудомоечная машина"],
+        "description": "Двухкомнатная квартира в пешей доступности от Невского проспекта. Заезд с 14:00, выезд до 12:00.",
         "booked_ranges": (),
     },
 )
@@ -279,9 +336,11 @@ class PostgresStorage:
         self._pool: asyncpg.Pool | None = None
 
     async def initialize(self) -> None:
+        if asyncpg is None:
+            raise RuntimeError("Пакет asyncpg не установлен. Установите asyncpg для работы с PostgreSQL.")
         self._pool = await asyncpg.create_pool(dsn=self._dsn)
         await self._create_tables()
-        await self._seed_faq_if_empty()
+        await self._seed_demo_data()
 
     async def _create_tables(self) -> None:
         """Создаёт только служебные таблицы бота, не затрагивая public.apartments и public.apartment_bookings."""
@@ -311,11 +370,37 @@ class PostgresStorage:
                     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
                 );
 
+                CREATE TABLE IF NOT EXISTS apartments (
+                    id VARCHAR(50) PRIMARY KEY,
+                    title VARCHAR(255) NOT NULL,
+                    city VARCHAR(100) NOT NULL,
+                    district VARCHAR(100),
+                    address VARCHAR(255),
+                    rooms INT NOT NULL,
+                    max_guests INT NOT NULL,
+                    price_per_night INT NOT NULL,
+                    cleaning_fee INT DEFAULT 0,
+                    deposit INT DEFAULT 0,
+                    rating FLOAT DEFAULT 0,
+                    amenities JSONB DEFAULT '[]'::jsonb,
+                    description TEXT
+                );
+
+                ALTER TABLE apartments ADD COLUMN IF NOT EXISTS address VARCHAR(255);
+
+                CREATE TABLE IF NOT EXISTS booked_ranges (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    apartment_id VARCHAR(50) REFERENCES apartments(id) ON DELETE CASCADE,
+                    check_in DATE NOT NULL,
+                    check_out DATE NOT NULL,
+                    UNIQUE(apartment_id, check_in, check_out)
+                );
+
                 CREATE TABLE IF NOT EXISTS faq_entries (
                     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                     question TEXT NOT NULL,
                     answer TEXT NOT NULL,
-                    apartment_id VARCHAR(50),
+                    apartment_id VARCHAR(50) REFERENCES apartments(id) ON DELETE CASCADE,
                     keywords JSONB DEFAULT '[]'::jsonb
                 );
 
@@ -349,16 +434,42 @@ class PostgresStorage:
                 CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
                 CREATE INDEX IF NOT EXISTS idx_messages_external_id ON messages(external_message_id);
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                CREATE INDEX IF NOT EXISTS idx_booked_ranges_apartment ON booked_ranges(apartment_id);
                 """
             )
 
-    async def _seed_faq_if_empty(self) -> None:
-        """Заполняет базовый FAQ только если таблица faq_entries пуста. Не трогает apartments/apartment_bookings."""
+    async def _seed_demo_data(self) -> None:
         assert self._pool is not None
         async with self._pool.acquire() as conn:
-            count = await conn.fetchval("SELECT COUNT(*) FROM faq_entries")
+            count = await conn.fetchval("SELECT COUNT(*) FROM apartments")
             if count > 0:
                 return
+
+            await conn.executemany(
+                """
+                INSERT INTO apartments
+                (id, title, city, district, address, rooms, max_guests, price_per_night, cleaning_fee, deposit, rating, amenities, description)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
+                """,
+                [
+                    (
+                        apt["id"],
+                        apt["title"],
+                        apt["city"],
+                        apt["district"],
+                        apt.get("address"),
+                        apt["rooms"],
+                        apt["max_guests"],
+                        apt["price_per_night"],
+                        apt["cleaning_fee"],
+                        apt["deposit"],
+                        apt["rating"],
+                        json.dumps(apt["amenities"], ensure_ascii=False),
+                        apt["description"],
+                    )
+                    for apt in DEFAULT_APARTMENTS_DATA
+                ],
+            )
 
             await conn.executemany(
                 """
@@ -374,6 +485,17 @@ class PostgresStorage:
                     for item in DEFAULT_FAQ_DATA
                 ],
             )
+
+            booked_rows = [
+                (apt["id"], start_d, end_d)
+                for apt in DEFAULT_APARTMENTS_DATA
+                for start_d, end_d in apt["booked_ranges"]
+            ]
+            if booked_rows:
+                await conn.executemany(
+                    "INSERT INTO booked_ranges (apartment_id, check_in, check_out) VALUES ($1, $2, $3)",
+                    booked_rows,
+                )
 
     async def close(self) -> None:
         if self._pool:
@@ -452,22 +574,16 @@ class PostgresApartmentRepository:
     async def get_by_id(self, apartment_id: str) -> dict[str, Any] | None:
         num = parse_apartment_ref(apartment_id)
         async with self._pool.acquire() as conn:
-            if num is not None:
-                row = await conn.fetchrow(
-                    "SELECT * FROM public.apartments WHERE num_in_sheet = $1 OR id = $1 LIMIT 1",
-                    num,
-                )
-            else:
-                row = await conn.fetchrow(
-                    "SELECT * FROM public.apartments WHERE LOWER(address) LIKE LOWER($1) ORDER BY num_in_sheet LIMIT 1",
-                    f"%{apartment_id.strip()}%",
-                )
-            return self._row_to_apartment(row) if row else None
+            row = await conn.fetchrow(
+                "SELECT * FROM apartments WHERE LOWER(id) = LOWER($1)",
+                apartment_id.strip(),
+            )
+            return dict(row) if row else None
 
     async def get_all(self) -> list[dict[str, Any]]:
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch("SELECT * FROM public.apartments ORDER BY num_in_sheet ASC, id ASC")
-            return [self._row_to_apartment(row) for row in rows]
+            rows = await conn.fetch("SELECT * FROM apartments ORDER BY rating DESC")
+            return [dict(row) for row in rows]
 
     async def is_available(self, apartment_id: str, check_in: date, check_out: date) -> bool:
         num = parse_apartment_ref(apartment_id)
@@ -477,14 +593,13 @@ class PostgresApartmentRepository:
             overlap = await conn.fetchval(
                 """
                 SELECT EXISTS (
-                    SELECT 1
-                    FROM public.apartment_bookings b
-                    JOIN public.apartments a ON a.id = b.apartment_id
-                    WHERE (a.id = $1 OR a.num_in_sheet = $1)
-                      AND daterange(b.date_from, b.date_to, '[)') && daterange($2::date, $3::date, '[)')
+                    SELECT 1 FROM booked_ranges
+                    WHERE LOWER(apartment_id) = LOWER($1)
+                      AND check_in < $3
+                      AND check_out > $2
                 )
                 """,
-                num,
+                apartment_id.strip(),
                 check_in,
                 check_out,
             )

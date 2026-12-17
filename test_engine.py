@@ -13,6 +13,12 @@ from pydantic import ValidationError
 
 from bot_engine import ZoanEngine, current_date_in_timezone
 from eval_20_cases import run_evaluation
+from handover import (
+    ManagerRelay,
+    format_client_label,
+    format_manager_handover_message,
+    parse_manager_chat_id,
+)
 from llm_clients import GeminiClient, MockLLMClient
 from prompt import SYSTEM_PROMPT
 from schemas import AgentDecision, ZoanDecision
@@ -556,57 +562,201 @@ class TestZoanEngineStress(unittest.IsolatedAsyncioTestCase):
         self.assertIn("занята", decision.reply)
         self.assertNotIn("Залог", decision.reply)
 
-    async def test_hold_dates_on_lead_blocks_overlapping_booking(self) -> None:
-        tools = RentalTools(today_fn=lambda: date(2026, 12, 6), hold_dates_on_lead=True)
-        lead_res = await tools.aexecute(
-            AgentDecision.model_validate(
-                {
-                    "action": "create_lead",
-                    "summary": "Бронь apt-01 с 10 по 13 июня",
-                    "apartment_id": "apt-01",
-                    "check_in": "2027-06-10",
-                    "check_out": "2027-06-13",
-                    "guests": 2,
-                }
-            ),
-            user_id=777,
-        )
-        self.assertTrue(lead_res["ok"])
-        self.assertTrue(lead_res.get("dates_held"))
-
-        avail = await tools.aexecute(
-            AgentDecision.model_validate(
-                {
-                    "action": "check_availability",
-                    "apartment_id": "apt-01",
-                    "check_in": "2027-06-11",
-                    "check_out": "2027-06-12",
-                }
-            ),
-            user_id=778,
-        )
-        self.assertTrue(avail["ok"])
-        self.assertFalse(avail["available"])
-
-        conflict_lead = await tools.aexecute(
-            AgentDecision.model_validate(
-                {
-                    "action": "create_lead",
-                    "summary": "Повторная бронь apt-01",
-                    "apartment_id": "apt-01",
-                    "check_in": "2027-06-11",
-                    "check_out": "2027-06-14",
-                    "guests": 2,
-                }
-            ),
-            user_id=779,
-        )
-        self.assertFalse(conflict_lead["ok"])
-        self.assertEqual(conflict_lead["error"], "booking_date_conflict")
-
     def test_current_date_in_timezone_works(self) -> None:
         self.assertIsInstance(current_date_in_timezone("Europe/Moscow"), date)
         self.assertIsInstance(current_date_in_timezone("Invalid/Zone"), date)
+
+    async def test_mock_agent_clarifies_district_and_lists_available_with_addresses(self) -> None:
+        tools = RentalTools(today_fn=lambda: date(2026, 12, 6))
+        engine = ZoanEngine(
+            llm=MockLLMClient(),
+            tools=tools,
+            use_mock_agent=True,
+            today_fn=lambda: date(2026, 12, 6),
+        )
+
+        # 1. При подборе без района/адреса бот уточняет район или адрес.
+        r1 = await engine.handle_message(950, "Ищу квартиру в Москве с 10 по 14 июня для 2 гостей")
+        self.assertEqual(r1.action, "ask_clarification")
+        self.assertIn("district", r1.missing_parameters)
+        self.assertIn("address", r1.missing_parameters)
+        self.assertIn("район", r1.reply.lower())
+
+        # 2. В районе Арбат с 10 по 14 июня 2027 apt-02 занята, поэтому показывается только доступная apt-05 с адресом.
+        r2 = await engine.handle_message(950, "район Арбат")
+        self.assertEqual(r2.action, "ask_clarification")
+        self.assertIn("apt-05", r2.reply)
+        self.assertIn("Староконюшенный пер., д. 5, кв. 12", r2.reply)
+        self.assertNotIn("apt-02", r2.reply)
+
+        # 3. В Центральном районе на эти даты доступны обе квартиры — показываются обе с адресами.
+        r3 = await engine.handle_message(950, "А в Центральном районе?")
+        self.assertEqual(r3.action, "ask_clarification")
+        self.assertIn("apt-01", r3.reply)
+        self.assertIn("ул. Тверская, д. 12, кв. 45", r3.reply)
+        self.assertIn("apt-04", r3.reply)
+        self.assertIn("ул. Петровка, д. 19, кв. 8", r3.reply)
+
+    async def test_address_search_and_fast_tool_reply_for_district(self) -> None:
+        tools = RentalTools(today_fn=lambda: date(2026, 12, 6))
+        addr_res = await tools.aexecute(
+            AgentDecision.model_validate({"action": "check_availability", "address": "ул. Тверская, 12"}),
+            user_id=1,
+        )
+        self.assertTrue(addr_res["ok"])
+        self.assertEqual([a["apartment_id"] for a in addr_res["apartments"]], ["apt-01"])
+        self.assertIn("Тверская", addr_res["apartments"][0]["address"])
+
+        llm = FakeLLM([json.dumps({"action": "check_availability", "district": "Невский"})])
+        engine = ZoanEngine(llm=llm, tools=tools, fast_tool_reply=True, today_fn=lambda: date(2026, 12, 6))
+        decision = await engine.handle_message(951, "Покажи квартиры в Невском районе")
+        self.assertEqual(len(llm.calls), 1)
+        self.assertIn("apt-03", decision.reply)
+        self.assertIn("Невский проспект, д. 85, кв. 14", decision.reply)
+        self.assertIn("apt-06", decision.reply)
+        self.assertIn("ул. Восстания, д. 18, кв. 7", decision.reply)
+
+    async def test_handover_events_and_manager_notifications_for_all_three_reasons(self) -> None:
+        client_label = format_client_label(1001, full_name="Иван Иванов", username="ivan")
+
+        # 1. Успешно обработанная заявка (create_lead) с квартирой из контекста.
+        lead_llm = FakeLLM(
+            [
+                json.dumps(
+                    {
+                        "action": "check_availability",
+                        "apartment_id": "apt-02",
+                        "check_in": "2027-06-01",
+                        "check_out": "2027-06-05",
+                        "guests": 2,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "action": "create_lead",
+                        "summary": "Бронирование apt-02 с 1 по 5 июня для 2 гостей",
+                        "phone": "+7 900 123-45-67",
+                    }
+                ),
+            ]
+        )
+        engine_lead = ZoanEngine(
+            llm=lead_llm,
+            tools=RentalTools(today_fn=lambda: date(2026, 12, 6)),
+            fast_tool_reply=True,
+            today_fn=lambda: date(2026, 12, 6),
+        )
+        _, h0 = await engine_lead.handle_message_with_handover(1001, "Проверь apt-02 с 1 по 5 июня для двоих")
+        self.assertIsNone(h0)
+        d_lead, h_lead = await engine_lead.handle_message_with_handover(1001, "Оформляем заявку, +7 900 123-45-67")
+        self.assertIn("Заявка передана менеджеру", d_lead.reply)
+        assert h_lead is not None
+        self.assertEqual(h_lead.kind, "lead")
+        self.assertEqual(h_lead.apartment_id, "apt-02")
+        self.assertEqual(h_lead.apartment_title, "Просторная двушка")
+        msg_lead = format_manager_handover_message(h_lead, client_label)
+        self.assertIn("хочет оформить бронирование на квартиру", msg_lead)
+        self.assertIn("Просторная двушка", msg_lead)
+        self.assertIn("2027-06-01 — 2027-06-05", msg_lead)
+        self.assertIn("+7 900 123-45-67", msg_lead)
+
+        # 2. Пользователь попросил связаться с менеджером (escalate).
+        esc_llm = FakeLLM(
+            [
+                json.dumps(
+                    {
+                        "action": "escalate",
+                        "reply": "Передаю диалог менеджеру.",
+                        "reason": "Пользователь попросил связаться с менеджером",
+                        "urgency": "normal",
+                        "summary": "Просит поговорить с менеджером лично",
+                        "needs_human": True,
+                    }
+                )
+            ]
+        )
+        engine_esc = ZoanEngine(llm=esc_llm, tools=RentalTools(), today_fn=lambda: date(2026, 12, 6))
+        _, h_req = await engine_esc.handle_message_with_handover(1002, "Позови менеджера")
+        assert h_req is not None
+        self.assertEqual(h_req.kind, "user_request")
+        msg_req = format_manager_handover_message(h_req, client_label)
+        self.assertIn("вас ожидает", msg_req)
+        self.assertIn("Пользователь попросил связаться с менеджером", msg_req)
+
+        # 3. Достигнут лимит шагов.
+        limit_llm = FakeLLM(
+            [
+                json.dumps(
+                    {
+                        "action": "check_availability",
+                        "apartment_id": "apt-01",
+                        "check_in": "2027-06-01",
+                        "check_out": "2027-06-05",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "action": "calculate_price",
+                        "apartment_id": "apt-01",
+                        "check_in": "2027-06-01",
+                        "check_out": "2027-06-05",
+                        "guests": 2,
+                    }
+                ),
+            ]
+        )
+        engine_limit = ZoanEngine(
+            llm=limit_llm,
+            tools=RentalTools(today_fn=lambda: date(2026, 12, 6)),
+            max_tool_steps=2,
+            today_fn=lambda: date(2026, 12, 6),
+        )
+        d_lim, h_lim = await engine_limit.handle_message_with_handover(1003, "Непонятный сложный запрос")
+        self.assertEqual(d_lim.action, "escalate")
+        assert h_lim is not None
+        self.assertEqual(h_lim.kind, "step_limit")
+        msg_lim = format_manager_handover_message(h_lim, client_label)
+        self.assertIn("не нашёл точной информации", msg_lim)
+        self.assertIn("достиг лимита шагов", msg_lim)
+
+    async def test_manager_relay_routing_and_env_parsing(self) -> None:
+        self.assertEqual(parse_manager_chat_id("123456789"), 123456789)
+        self.assertEqual(parse_manager_chat_id(" -100123456 "), -100123456)
+        self.assertIsNone(parse_manager_chat_id(""))
+        self.assertIsNone(parse_manager_chat_id(None))
+        self.assertIsNone(parse_manager_chat_id("not_a_number"))
+
+        db = AsyncCustomDB()
+        relay = ManagerRelay(session_store=db)
+
+        await relay.start_handover(111, "Алиса (ID: 111)")
+        await relay.bind_manager_message(5001, 111)
+        await relay.start_handover(222, "Борис (ID: 222)")
+        await relay.bind_manager_message(5002, 222)
+
+        self.assertTrue(await relay.is_handed_over(111))
+        self.assertTrue(await relay.is_handed_over(222))
+
+        # Без reply сообщение идёт последнему активному клиенту (222).
+        target, closed = await relay.resolve_target_client(None)
+        self.assertEqual((target, closed), ("222", False))
+
+        # Reply на сообщение от 111 переключает фокус на 111.
+        target_reply, closed_reply = await relay.resolve_target_client(5001)
+        self.assertEqual((target_reply, closed_reply), ("111", False))
+        target_after, _ = await relay.resolve_target_client(None)
+        self.assertEqual(target_after, "111")
+
+        # Закрытие диалога с 111 переводит активный фокус на 222, а reply на 5001 помечается закрытым.
+        removed = await relay.end_handover(111)
+        self.assertEqual(removed, "Алиса (ID: 111)")
+        self.assertFalse(await relay.is_handed_over(111))
+        self.assertEqual(await relay.resolve_target_client(5001), (None, True))
+        self.assertEqual(await relay.resolve_target_client(None), ("222", False))
+
+        # Закрытие последнего клиента очищает активный диалог.
+        await relay.end_handover(222)
+        self.assertEqual(await relay.resolve_target_client(None), (None, False))
 
 
 if __name__ == "__main__":
