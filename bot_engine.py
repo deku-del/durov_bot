@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Literal
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import ValidationError
 
 from llm_clients import LLMClientProtocol
-from mock_agent import MockAgent, format_apartments_reply, format_nights
+from mock_agent import MockAgent, format_apartment_label, format_apartments_reply, format_nights
 from prompt import SYSTEM_PROMPT
 from schemas import CONTEXT_PARAMETER_KEYS, TOOL_ACTIONS, AgentDecision
 from storage import InMemorySessionStore, SessionStore, maybe_await
@@ -67,20 +68,24 @@ class UserSession:
     messages: list[dict[str, str]] = field(default_factory=list)
     last_parameters: dict[str, Any] = field(default_factory=dict)
     clarification_count: int = 0
+    updated_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "messages": self.messages,
             "last_parameters": self.last_parameters,
             "clarification_count": self.clarification_count,
+            "updated_at": self.updated_at,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UserSession:
+        raw_ts = data.get("updated_at")
         return cls(
             messages=list(data.get("messages") or []),
             last_parameters=dict(data.get("last_parameters") or {}),
             clarification_count=int(data.get("clarification_count") or 0),
+            updated_at=float(raw_ts) if raw_ts is not None else None,
         )
 
 
@@ -93,13 +98,15 @@ class ZoanEngine:
         tools: RentalTools,
         max_history: int = 20,
         max_tool_steps: int = 10,
-        max_clarification_steps: int = 10,
+        max_clarification_steps: int = 8,
         timezone_name: str = "Europe/Moscow",
         today_fn: Callable[[], date] | None = None,
         session_store: SessionStore | None = None,
         min_tool_confidence: float = 0.65,
         use_mock_agent: bool = False,
         fast_tool_reply: bool = False,
+        session_ttl_seconds: int = 14400,
+        time_fn: Callable[[], float] | None = None,
     ) -> None:
         self._llm = llm
         self._tools = tools
@@ -112,6 +119,8 @@ class ZoanEngine:
         self._min_tool_confidence = min_tool_confidence
         self._use_mock_agent = use_mock_agent
         self._fast_tool_reply = fast_tool_reply
+        self._session_ttl_seconds = session_ttl_seconds
+        self._time_fn = time_fn or time.time
         self._user_locks: dict[str, asyncio.Lock] = {}
         self._mock_agent = MockAgent(today_fn=self._today_fn) if use_mock_agent else None
 
@@ -129,9 +138,21 @@ class ZoanEngine:
 
     async def _load_session(self, user_id: int | str) -> UserSession:
         raw = await maybe_await(self._session_store.get(user_id))
-        return UserSession.from_dict(raw) if raw else UserSession()
+        if not raw:
+            return UserSession(updated_at=self._time_fn())
+        session = UserSession.from_dict(raw)
+        if (
+            self._session_ttl_seconds > 0
+            and session.updated_at is not None
+            and (self._time_fn() - session.updated_at) > self._session_ttl_seconds
+        ):
+            logger.info("Сессия пользователя %s истекла по TTL (%s сек), сбрасываем контекст", user_id, self._session_ttl_seconds)
+            await maybe_await(self._session_store.delete(user_id))
+            return UserSession(updated_at=self._time_fn())
+        return session
 
     async def _save_session(self, user_id: int | str, session: UserSession) -> None:
+        session.updated_at = self._time_fn()
         await maybe_await(self._session_store.save(user_id, session.to_dict()))
 
     async def handle_message(self, user_id: int | str, text: str) -> AgentDecision:
@@ -485,6 +506,22 @@ class ZoanEngine:
     def _format_fast_tool_reply(action: str, data: dict[str, Any]) -> AgentDecision | None:
         """Мгновенно формирует ответ по шаблону из ToolResult (экономит второй вызов LLM)."""
         if not data.get("ok"):
+            if action in ("create_lead", "calculate_price") and data.get("error") in (
+                "apartment_unavailable_for_dates",
+                "booking_date_conflict",
+            ):
+                apt_label = format_apartment_label(data.get("apartment_id")) or str(data.get("title") or "Квартира")
+                booked_until = data.get("booked_until")
+                free_note = f" — она освободится {booked_until}" if booked_until else ""
+                return AgentDecision(
+                    action="ask_clarification",
+                    reply=(
+                        f"К сожалению, {apt_label} уже занята на выбранные даты{free_note}. "
+                        "Выберите другие даты (например, с даты освобождения) или другую квартиру."
+                    ),
+                    clarify_questions=["Проверить другие даты или другую квартиру?"],
+                    confidence=0.95,
+                )
             return None
         if action == "check_availability":
             if "apartments" in data:
@@ -501,22 +538,42 @@ class ZoanEngine:
                     clarify_questions=["Рассчитать полную стоимость проживания?"],
                     confidence=0.95,
                 )
+            title = data.get("title") or data.get("apartment_id")
+            if data.get("reason"):
+                return AgentDecision(
+                    action="ask_clarification",
+                    reply=(
+                        f"К сожалению, квартира {title} не подходит на выбранные параметры: {data['reason']}. "
+                        "Могу подобрать другой вариант или передать заявку менеджеру."
+                    ),
+                    clarify_questions=["Подобрать другой вариант или оставить заявку менеджеру?"],
+                    confidence=0.95,
+                )
+            booked_until = data.get("booked_until")
+            free_note = f" — она освободится {booked_until}" if booked_until else ""
+            suggest_dates = (
+                f"«Проверь с {booked_until}»"
+                if booked_until
+                else "«Проверь на 20–24 июня»"
+            )
             return AgentDecision(
                 action="ask_clarification",
                 reply=(
-                    f"К сожалению, квартира {data.get('title') or data.get('apartment_id')} занята на выбранные даты. "
-                    "Могу проверить другие даты или передать заявку менеджеру — например, напишите: "
-                    "«Проверь на 20–24 июня» или «Оставь заявку менеджеру»."
+                    f"К сожалению, квартира {title} занята на выбранные даты{free_note}. "
+                    f"Могу проверить другие даты или передать заявку менеджеру — например, напишите: "
+                    f"{suggest_dates} или «Оставь заявку менеджеру»."
                 ),
                 clarify_questions=["Проверить другие даты или оставить заявку менеджеру?"],
                 confidence=0.95,
             )
         if action == "calculate_price":
             nights_text = format_nights(int(data.get("nights") or 0))
+            guests_val = data.get("guests")
+            guests_text = f" для {guests_val} гостей" if guests_val else ""
             return AgentDecision(
                 action="ask_clarification",
                 reply=(
-                    f"Для {data.get('title') or data.get('apartment_id')} на {nights_text} "
+                    f"Для {data.get('title') or data.get('apartment_id')} на {nights_text}{guests_text} "
                     f"стоимость составляет {data.get('total_price')} ₽ "
                     f"(уборка {data.get('cleaning_fee', 0)} ₽). Залог: {data.get('deposit', 0)} ₽ (возвращается при выезде). "
                     "Если всё подходит, напишите: «Оставь заявку менеджеру» и при желании укажите телефон."

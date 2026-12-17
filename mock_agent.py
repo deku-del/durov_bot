@@ -24,6 +24,16 @@ def format_nights(nights: int) -> str:
     return f"{nights} {word}"
 
 
+def format_apartment_label(apartment_id: str | None) -> str:
+    """Преобразует внутренний ID 'apt-01' в понятное пользователю 'Квартира 1'."""
+    raw = str(apartment_id or "").strip()
+    if raw.lower().startswith("apt-"):
+        tail = raw[4:].strip()
+        if tail.isdigit():
+            return f"Квартира {int(tail)}"
+    return raw
+
+
 def format_apartments_reply(data: dict[str, Any]) -> AgentDecision:
     """Формирует список доступных квартир с адресами по результату поиска по району/адресу."""
     apartments = data.get("apartments") or []
@@ -38,10 +48,12 @@ def format_apartments_reply(data: dict[str, Any]) -> AgentDecision:
 
     if not apartments:
         if int(data.get("matched_total") or 0) > 0:
+            nearest = data.get("nearest_free_date")
+            nearest_note = f" Ближайшая дата освобождения среди подходящих вариантов: {nearest}." if nearest else ""
             return AgentDecision(
                 action="ask_clarification",
                 reply=(
-                    "К сожалению, в выбранном районе или по этому адресу все квартиры заняты на указанные даты. "
+                    f"К сожалению, в выбранном районе или по этому адресу все квартиры заняты на указанные даты.{nearest_note} "
                     "Проверить другой район, другие даты или оставить заявку менеджеру?"
                 ),
                 clarify_questions=["Проверить другой район, другие даты или оставить заявку менеджеру?"],
@@ -51,7 +63,7 @@ def format_apartments_reply(data: dict[str, Any]) -> AgentDecision:
             action="ask_clarification",
             reply=(
                 "К сожалению, в указанном районе или по этому адресу пока нет подходящих квартир. "
-                "Уточните другой район или адрес (например: Центральный, Арбат или Невский), "
+                "Уточните другой район или адрес (например: Иристонский, Северо-Западный, Промышленный, Затеречный), "
                 "либо напишите «оставить заявку» — менеджер подберёт вариант вручную."
             ),
             clarify_questions=["Какой другой район или адрес проверить?"],
@@ -67,24 +79,35 @@ def format_apartments_reply(data: dict[str, Any]) -> AgentDecision:
         header = f"Доступные квартиры{dates_suffix}:"
 
     lines = [header]
-    for apt in apartments:
+    for apt in apartments[:10]:
+        apt_label = format_apartment_label(apt.get("apartment_id"))
+        booking_note = ""
+        if apt.get("currently_occupied") and apt.get("booked_until"):
+            booking_note = f"\n  ⚠️ Сейчас занята (освободится {apt['booked_until']})"
+        elif apt.get("booked_from") and apt.get("booked_until"):
+            booking_note = f"\n  📅 Ближайшая бронь: {apt['booked_from']} — {apt['booked_until']} (в остальные даты свободна)"
         lines.append(
-            f"• {apt.get('apartment_id')} — {apt.get('title')}\n"
+            f"• {apt_label} — {apt.get('title')}\n"
             f"  Адрес: {apt.get('address') or 'Адрес уточняется'} | "
-            f"до {apt.get('max_guests')} гостей | {apt.get('price_per_night')} ₽/ночь"
+            f"до {apt.get('max_guests')} гостей | {apt.get('price_per_night')} ₽/ночь{booking_note}"
         )
+    if len(apartments) > 10:
+        lines.append(f"...и ещё {len(apartments) - 10} вариантов. Уточните район (Иристонский, Северо-Западный, Промышленный, Затеречный) для сужения поиска.")
 
+    first_label = format_apartment_label(apartments[0].get("apartment_id")).lower()
     if dates_checked:
         lines.append(
             "\nНапишите номер квартиры (например, "
-            f"{apartments[0].get('apartment_id')}), чтобы рассчитать точную стоимость или оставить заявку."
+            f"«{first_label}») и количество гостей, чтобы рассчитать точную стоимость или оставить заявку."
         )
-        questions = ["Какая квартира из списка вам подходит?"]
+        questions = ["Какая квартира из списка вам подходит и сколько будет гостей?"]
     else:
         lines.append(
-            "\nНапишите номер квартиры и даты заезда/выезда, чтобы проверить доступность на ваши числа и рассчитать стоимость."
+            "\nНапишите номер квартиры (например, "
+            f"«{first_label}»), даты заезда/выезда и количество гостей, "
+            "чтобы проверить доступность на ваши числа и рассчитать стоимость."
         )
-        questions = ["Какая квартира и на какие даты вас интересует?"]
+        questions = ["Какая квартира, даты и количество гостей вас интересуют?"]
 
     return AgentDecision(
         action="ask_clarification",
@@ -166,21 +189,26 @@ class MockAgent:
             return AgentDecision(
                 action="ask_clarification",
                 reply=(
-                    "Привет! Я Zoan — помощник по посуточной аренде квартир. 🏠\n\n"
-                    "Могу проверить доступность квартиры на даты, рассчитать стоимость, "
-                    "рассказать о правилах и передать заявку менеджеру.\n\n"
-                    "Примеры запросов:\n"
-                    "• «Свободна ли apt-02 с 10 по 14 июня для 2 гостей?»\n"
-                    "• «Рассчитайте стоимость apt-01 с 15 по 18 июля на двоих»\n"
-                    "• «Ищу квартиру в Москве с 10 по 13 июня для 2 гостей, бюджет до 8 000 ₽ за ночь»"
+                    "Здравствуйте! Я Zoan — помощник по посуточной аренде квартир. 🏠\n"
+                    "Подскажите, пожалуйста, в каком городе, районе или по какому адресу вы ищете жильё, "
+                    "на какие даты и для скольких гостей (или напишите номер квартиры, например apt-02)?"
                 ),
-                clarify_questions=["Какая квартира или даты вас интересуют?"],
+                clarify_questions=["Какой город, район, даты и количество гостей вас интересуют?"],
                 missing_parameters=["apartment_id", "check_in", "check_out"],
                 confidence=1.0,
             )
 
-        # 5. Вопросы про правила / FAQ.
-        if re.search(r"\b(залог\w*|животные\w*|собак\w*|кошек\w*|питомцы\w*|заезд\w*|выезд\w*|курение\w*|правила\w*)\b", q):
+        # 5. Вопросы про правила / удобства / FAQ.
+        if re.search(
+            r"\b(залог\w*|животные\w*|животн\w*|собак\w*|кошк\w*|кошек\w*|питом\w*|заезд\w*|выезд\w*|курен\w*|курит\w*|правил\w*|"
+            r"кухн\w*|гарнитур\w*|мебел\w*|диван\w*|кроват\w*|шкаф\w*|холодильн\w*|микроволн\w*|плит\w*|посуд\w*|"
+            r"wifi|wi-fi|вай-?фай\w*|интернет\w*|парков\w*|кондиц\w*|стирал\w*|лифт\w*|удобств\w*|балкон\w*|телевизор\w*|тв|фен\w*|утюг\w*|"
+            r"раньше|позже|минимальн\w*|скидк\w*|дет\w*|ребен\w*|ребён\w*|полотенц\w*|постельн\w*|ключ\w*|продл\w*|"
+            r"вечерин\w*|отмен\w*|перенест\w*|оплат\w*|предоплат\w*|перевод\w*|командиров\w*|отчетн\w*|отчётн\w*|"
+            r"дополнительн\w*|фото\w*|видео|просмотр\w*|долгосрочн\w*|договор\w*|коммунальн\w*|комисси\w*|сломал\w*|забыл\w*|убирать|"
+            r"паспорт\w*|каких район\w*|заселиться сразу|сегодня|не соответствует|чек\w*|квитанц\w*|перед заселени\w*|соблюдать)\b",
+            q,
+        ):
             apt_id = self._extract_apartment_id(q) or last_params.get("apartment_id")
             return AgentDecision(
                 action="search_faq",
@@ -444,7 +472,7 @@ class MockAgent:
         elif dates and not apt_id:
             reply = (
                 f"Даты с {dates[0].isoformat()} по {dates[1].isoformat()} записал. "
-                "Подскажите, в каком районе, по какому адресу или какую конкретную квартиру (apt-01 — apt-06) проверить?"
+                "Подскажите, в каком городе, районе, по какому адресу или какую конкретную квартиру (apt-01 — apt-06) проверить?"
             )
             clarify = ["Какой район, адрес или номер квартиры вас интересует?"]
         elif city and not dates:
@@ -475,6 +503,19 @@ class MockAgent:
     @staticmethod
     def _reply_from_tool_result(action_name: str, data: dict[str, Any]) -> AgentDecision:
         if not data.get("ok"):
+            if data.get("error") in ("apartment_unavailable_for_dates", "booking_date_conflict"):
+                apt_label = format_apartment_label(data.get("apartment_id")) or str(data.get("title") or "выбранная квартира")
+                booked_until = data.get("booked_until")
+                free_note = f" — она освободится {booked_until}" if booked_until else ""
+                return AgentDecision(
+                    action="ask_clarification",
+                    reply=(
+                        f"К сожалению, {apt_label} занята на выбранные даты{free_note}. "
+                        "Выберите другие даты или другую квартиру."
+                    ),
+                    clarify_questions=["Какие другие даты или квартиру проверить?"],
+                    confidence=0.95,
+                )
             if data.get("error") == "apartment_not_found":
                 return AgentDecision(
                     action="ask_clarification",
@@ -503,9 +544,15 @@ class MockAgent:
                     clarify_questions=["Рассчитать полную стоимость проживания?"],
                     confidence=0.95,
                 )
+            apt_label = format_apartment_label(data.get("apartment_id")) or str(data.get("apartment_id"))
+            booked_until = data.get("booked_until")
+            free_note = f" — она освободится {booked_until}" if booked_until else ""
             return AgentDecision(
                 action="ask_clarification",
-                reply=f"На выбранные даты квартира {data.get('apartment_id')} занята. Подобрать другие даты или передать заявку менеджеру?",
+                reply=(
+                    f"На выбранные даты {apt_label} занята{free_note}. "
+                    "Подобрать другие даты или передать заявку менеджеру?"
+                ),
                 clarify_questions=["Проверить другие даты или оставить заявку менеджеру?"],
                 confidence=0.95,
             )

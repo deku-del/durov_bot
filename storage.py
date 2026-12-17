@@ -199,6 +199,150 @@ DEFAULT_FAQ_DATA: tuple[dict[str, Any], ...] = (
         "apartment_id": None,
         "keywords": ["курени", "курит", "сигарет", "штраф"],
     },
+    {
+        "question": "Можно ли заселиться раньше?",
+        "answer": "Раннее заселение возможно при наличии свободной квартиры и согласовании с менеджером. Может взиматься дополнительная плата — уточняйте при бронировании.",
+        "apartment_id": None,
+        "keywords": ["раньше", "ранний заезд", "раннее заселение", "до 14"],
+    },
+    {
+        "question": "Можно ли выехать позже?",
+        "answer": "Поздний выезд возможен по предварительному согласованию и при отсутствии следующего бронирования. Условия и стоимость уточняются у менеджера.",
+        "apartment_id": None,
+        "keywords": ["позже", "поздний выезд", "после 12"],
+    },
+    {
+        "question": "Какая минимальная продолжительность проживания?",
+        "answer": "Минимальный срок посуточной аренды — от 1–2 суток в зависимости от квартиры. Точные условия указаны в карточке объекта.",
+        "apartment_id": None,
+        "keywords": ["минимальн", "минимум", "на 1 день", "на сутки", "продолжительност"],
+    },
+    {
+        "question": "Есть ли скидка при длительном проживании?",
+        "answer": "Для проживания на несколько дней или недель могут действовать специальные условия (например, промокод ZOAN10). Уточните даты или передайте запрос менеджеру.",
+        "apartment_id": None,
+        "keywords": ["скидк", "длительн", "промокод", "акци", "выгодн"],
+    },
+    {
+        "question": "Можно ли проживать с детьми?",
+        "answer": "Условия проживания с детьми зависят от конкретной квартиры. Укажите возраст и количество детей — мы проверим подходящие варианты.",
+        "apartment_id": None,
+        "keywords": ["дет", "ребён", "ребен", "малыш"],
+    },
+    {
+        "question": "Предоставляются ли полотенца и постельное бельё?",
+        "answer": "Комплектация зависит от выбранной квартиры. Обычно постельное бельё и полотенца предоставляются, точный состав можно уточнить у менеджера перед заездом.",
+        "apartment_id": None,
+        "keywords": ["полотенц", "постельн", "белье", "бельё"],
+    },
+    {
+        "question": "Как получить ключи?",
+        "answer": "Способ заселения и получения ключей (встреча или бесконтактное заселение) сообщается менеджером после подтверждения бронирования. Инструкция придёт вам заранее.",
+        "apartment_id": None,
+        "keywords": ["ключ", "бесконтактн", "заселиться", "как попасть"],
+    },
+    {
+        "question": "Можно ли продлить проживание?",
+        "answer": "Продление возможно при наличии свободных дат. Пожалуйста, сообщите менеджеру как можно раньше.",
+        "apartment_id": None,
+        "keywords": ["продл", "остаться ещё", "остаться еще"],
+    },
+    {
+        "question": "Можно ли принимать гостей и устраивать вечеринки?",
+        "answer": "Вечеринки и шумные мероприятия в квартирах запрещены. Правила посещения гостей уточняются по конкретному объекту — уважайте соседей и соблюдайте тишину.",
+        "apartment_id": None,
+        "keywords": ["вечерин", "праздник", "шуметь", "тишин", "посетител", "принимать гостей"],
+    },
+    {
+        "question": "Как отменить или перенести бронирование?",
+        "answer": "Для отмены или переноса дат свяжитесь с менеджером как можно раньше. Он подскажет возможные варианты переноса или возврата предоплаты.",
+        "apartment_id": None,
+        "keywords": ["отмен", "перенести", "изменить даты", "планы изменились", "возврат предоплат"],
+    },
+    {
+        "question": "Какие способы оплаты доступны и нужна ли предоплата?",
+        "answer": "Оплата возможна переводом или наличными (точный способ зависит от объекта). Условия предоплаты и подтверждения оплаты сообщает менеджер перед бронированием.",
+        "apartment_id": None,
+        "keywords": ["оплат", "предоплат", "перевод", "карт", "наличн", "реквизит"],
+    },
+    {
+        "question": "Можно ли арендовать квартиру для командировки?",
+        "answer": "Да, возможна аренда для командировки. Сообщите даты, бюджет и нужны ли отчётные документы — подберём подходящий вариант и передадим менеджеру.",
+        "apartment_id": None,
+        "keywords": ["командиров", "отчётн", "отчетн", "документ", "чеки"],
+    },
+    {
+        "question": "Есть ли дополнительные платежи?",
+        "answer": "В зависимости от квартиры может взиматься плата за финальную уборку и возвратный залог. Итоговую сумму бот показывает отдельно до подтверждения заявки.",
+        "apartment_id": None,
+        "keywords": ["дополнительн", "платеж", "сбор", "скрыт"],
+    },
+    {
+        "question": "Можно ли посмотреть фотографии или саму квартиру до аренды?",
+        "answer": "Дополнительные фотографии или видео можно запросить у менеджера. Возможность очного просмотра до заезда зависит от текущей занятости квартиры.",
+        "apartment_id": None,
+        "keywords": ["фото", "видео", "посмотреть квартир", "просмотр"],
+    },
+    {
+        "question": "Возможна ли долгосрочная аренда и договор?",
+        "answer": "Долгосрочная аренда (на несколько месяцев) и условия договора, коммунальных платежей, комиссии и регистрации обсуждаются индивидуально с менеджером.",
+        "apartment_id": None,
+        "keywords": ["долгосрочн", "на месяц", "на год", "договор", "коммунальн", "комисси", "регистрац", "расторгн"],
+    },
+    {
+        "question": "Что делать при поломке, потере ключей или забытых вещах?",
+        "answer": "Сразу сообщите менеджеру (или нажмите «Связаться с оператором» / /operator). Не разбирайте технику самостоятельно; при потере ключей или забытых вещах менеджер поможет всё решить.",
+        "apartment_id": None,
+        "keywords": ["сломал", "потерял ключ", "забыл вещ", "неисправност", "задерживаюсь", "опаздываю"],
+    },
+    {
+        "question": "Нужно ли убирать квартиру и как происходит выезд?",
+        "answer": "Перед выездом до 12:00 достаточно оставить квартиру в аккуратном состоянии и передать ключи по инструкции менеджера. Хранение вещей после выезда возможно по согласованию.",
+        "apartment_id": None,
+        "keywords": ["убирать", "уборка перед выездом", "хранение вещ", "оставить вещ"],
+    },
+    {
+        "question": "В каких районах находятся квартиры?",
+        "answer": "Наши квартиры во Владикавказе расположены в Иристонском, Северо-Западном, Промышленном и Затеречном районах. Напишите нужный район — покажу доступные варианты с адресами.",
+        "apartment_id": None,
+        "keywords": ["каких район", "районы", "где находятся", "локац"],
+    },
+    {
+        "question": "Какие документы нужны для аренды?",
+        "answer": "Для заселения и оформления аренды обычно требуется паспорт (удостоверение личности) и данные арендатора. Точный перечень для выбранной квартиры подскажет менеджер.",
+        "apartment_id": None,
+        "keywords": ["документ", "паспорт", "удостоверени"],
+    },
+    {
+        "question": "Можно ли заселиться сразу (сегодня)?",
+        "answer": "Срочное заселение сегодня возможно при наличии свободной и готовой к заезду квартиры. Укажите район или номер квартиры, и мы сразу проверим доступность или соединим с менеджером.",
+        "apartment_id": None,
+        "keywords": ["заселиться сразу", "сегодня", "прямо сейчас", "срочно заселиться"],
+    },
+    {
+        "question": "Что делать, если квартира не соответствует описанию?",
+        "answer": "Пожалуйста, сразу напишите менеджеру (или нажмите «Связаться с оператором» / /operator) и приложите фотографии. Мы оперативно разберёмся и предложим решение.",
+        "apartment_id": None,
+        "keywords": ["не соответствует", "не совпадает", "отличается от описан", "отличается от фото"],
+    },
+    {
+        "question": "Как получить подтверждение оплаты?",
+        "answer": "После поступления оплаты менеджер отправит подтверждение (чек или квитанцию) удобным для вас способом — прямо в этот чат или по контакту из заявки.",
+        "apartment_id": None,
+        "keywords": ["подтверждение оплат", "чек", "квитанц"],
+    },
+    {
+        "question": "Что нужно сделать перед заселением?",
+        "answer": "Перед заселением проверьте инструкцию от менеджера, время прибытия и уточните способ получения ключей. Если вы задерживаетесь — просто предупредите менеджера в чате.",
+        "apartment_id": None,
+        "keywords": ["перед заселени", "до заселени", "подготовиться к заселени"],
+    },
+    {
+        "question": "Какие правила проживания нужно соблюдать?",
+        "answer": "Соблюдайте тишину в установленные часы (обычно после 22:00–23:00), бережно относитесь к имуществу, не курите в квартире, не проводите шумные вечеринки и не превышайте число гостей.",
+        "apartment_id": None,
+        "keywords": ["правила проживан", "соблюдать", "общие правила", "режим тишины"],
+    },
 )
 
 
@@ -247,14 +391,32 @@ class InMemoryApartmentRepository:
                 )
         return results
 
-    def get_next_booking(self, apartment_id: str) -> dict[str, Any] | None:
+    def get_next_booking(
+        self,
+        apartment_id: str,
+        check_in: date | None = None,
+        check_out: date | None = None,
+    ) -> dict[str, Any] | None:
         apt = self.get_by_id(apartment_id)
         if not apt:
             return None
+        ranges = sorted(apt.get("booked_ranges", ()))
+        if check_in and check_out:
+            overlapping = [(s, e) for s, e in ranges if not (check_out <= s or check_in >= e)]
+            if not overlapping:
+                return None
+            first_start, cur_end = overlapping[0]
+            for s, e in ranges:
+                if s >= first_start and s <= cur_end and e > cur_end:
+                    cur_end = e
+            return {
+                "apartment_id": apt["id"],
+                "date_from": first_start,
+                "date_to": cur_end,
+                "kind": "booked",
+            }
         today = date.today()
-        upcoming = sorted(
-            (s, e) for s, e in apt.get("booked_ranges", ()) if e > today
-        )
+        upcoming = [(s, e) for s, e in ranges if e > today]
         if not upcoming:
             return None
         return {
@@ -289,19 +451,35 @@ class InMemoryApartmentRepository:
         return {"ok": True, "booking_id": len(ranges), "apartment_id": apt["id"]}
 
 
+def _score_faq_row(query_lower: str, question: str, answer: str, keywords: list[str]) -> int:
+    score = 0
+    for kw in keywords:
+        if kw in query_lower:
+            score += 10 + len(kw)
+    if query_lower in question:
+        score += 20
+    elif query_lower in answer:
+        score += 5
+    return score
+
+
 class InMemoryFaqRepository:
     def __init__(self, entries: tuple[dict[str, Any], ...] = DEFAULT_FAQ_DATA) -> None:
         self._entries = list(entries)
 
     def search(self, query: str, apartment_id: str | None = None) -> dict[str, Any] | None:
-        q = query.lower()
+        q = query.lower().strip()
+        best_row: dict[str, Any] | None = None
+        best_score = 0
         for row in self._entries:
             if apartment_id and row.get("apartment_id") not in (None, apartment_id):
                 continue
             keywords = row.get("keywords") or []
-            if any(kw in q for kw in keywords) or q in row["question"].lower() or q in row["answer"].lower():
-                return dict(row)
-        return None
+            score = _score_faq_row(q, row["question"].lower(), row["answer"].lower(), keywords)
+            if score > best_score:
+                best_score = score
+                best_row = dict(row)
+        return best_row
 
 
 @dataclass
@@ -310,8 +488,23 @@ class InMemoryRecordRepository:
 
     def create(self, record: dict[str, Any]) -> str:
         rec_id = f"rec-{uuid4().hex[:8]}"
-        self.records.append({"id": rec_id, **record})
+        self.records.append({"id": rec_id, "status": "pending", "reject_reason": None, **record})
         return rec_id
+
+    def get_by_id(self, record_id: str) -> dict[str, Any] | None:
+        for rec in self.records:
+            if rec.get("id") == record_id:
+                return dict(rec)
+        return None
+
+    def update_status(self, record_id: str, status: str, reject_reason: str | None = None) -> bool:
+        for rec in self.records:
+            if rec.get("id") == record_id:
+                rec["status"] = status
+                if reject_reason is not None:
+                    rec["reject_reason"] = reject_reason
+                return True
+        return False
 
 
 class InMemorySessionStore:
@@ -340,7 +533,7 @@ class PostgresStorage:
             raise RuntimeError("Пакет asyncpg не установлен. Установите asyncpg для работы с PostgreSQL.")
         self._pool = await asyncpg.create_pool(dsn=self._dsn)
         await self._create_tables()
-        await self._seed_demo_data()
+        await self._seed_faq_if_empty()
 
     async def _create_tables(self) -> None:
         """Создаёт только служебные таблицы бота, не затрагивая public.apartments и public.apartment_bookings."""
@@ -370,37 +563,11 @@ class PostgresStorage:
                     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
                 );
 
-                CREATE TABLE IF NOT EXISTS apartments (
-                    id VARCHAR(50) PRIMARY KEY,
-                    title VARCHAR(255) NOT NULL,
-                    city VARCHAR(100) NOT NULL,
-                    district VARCHAR(100),
-                    address VARCHAR(255),
-                    rooms INT NOT NULL,
-                    max_guests INT NOT NULL,
-                    price_per_night INT NOT NULL,
-                    cleaning_fee INT DEFAULT 0,
-                    deposit INT DEFAULT 0,
-                    rating FLOAT DEFAULT 0,
-                    amenities JSONB DEFAULT '[]'::jsonb,
-                    description TEXT
-                );
-
-                ALTER TABLE apartments ADD COLUMN IF NOT EXISTS address VARCHAR(255);
-
-                CREATE TABLE IF NOT EXISTS booked_ranges (
-                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                    apartment_id VARCHAR(50) REFERENCES apartments(id) ON DELETE CASCADE,
-                    check_in DATE NOT NULL,
-                    check_out DATE NOT NULL,
-                    UNIQUE(apartment_id, check_in, check_out)
-                );
-
                 CREATE TABLE IF NOT EXISTS faq_entries (
                     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                     question TEXT NOT NULL,
                     answer TEXT NOT NULL,
-                    apartment_id VARCHAR(50) REFERENCES apartments(id) ON DELETE CASCADE,
+                    apartment_id VARCHAR(50),
                     keywords JSONB DEFAULT '[]'::jsonb
                 );
 
@@ -417,8 +584,13 @@ class PostgresStorage:
                     guests INT,
                     budget_per_night INT,
                     notes TEXT,
+                    status VARCHAR(50) DEFAULT 'pending',
+                    reject_reason TEXT,
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
                 );
+
+                ALTER TABLE leads ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'pending';
+                ALTER TABLE leads ADD COLUMN IF NOT EXISTS reject_reason TEXT;
 
                 CREATE TABLE IF NOT EXISTS escalations (
                     id VARCHAR(64) PRIMARY KEY,
@@ -434,42 +606,20 @@ class PostgresStorage:
                 CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
                 CREATE INDEX IF NOT EXISTS idx_messages_external_id ON messages(external_message_id);
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
-                CREATE INDEX IF NOT EXISTS idx_booked_ranges_apartment ON booked_ranges(apartment_id);
                 """
             )
 
-    async def _seed_demo_data(self) -> None:
+    async def _seed_faq_if_empty(self) -> None:
+        """Дозаполняет базовый FAQ недостающими вопросами. Не трогает apartments/apartment_bookings."""
         assert self._pool is not None
         async with self._pool.acquire() as conn:
-            count = await conn.fetchval("SELECT COUNT(*) FROM apartments")
-            if count > 0:
+            existing = {
+                row["question"]
+                for row in await conn.fetch("SELECT question FROM faq_entries")
+            }
+            missing = [item for item in DEFAULT_FAQ_DATA if item["question"] not in existing]
+            if not missing:
                 return
-
-            await conn.executemany(
-                """
-                INSERT INTO apartments
-                (id, title, city, district, address, rooms, max_guests, price_per_night, cleaning_fee, deposit, rating, amenities, description)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
-                """,
-                [
-                    (
-                        apt["id"],
-                        apt["title"],
-                        apt["city"],
-                        apt["district"],
-                        apt.get("address"),
-                        apt["rooms"],
-                        apt["max_guests"],
-                        apt["price_per_night"],
-                        apt["cleaning_fee"],
-                        apt["deposit"],
-                        apt["rating"],
-                        json.dumps(apt["amenities"], ensure_ascii=False),
-                        apt["description"],
-                    )
-                    for apt in DEFAULT_APARTMENTS_DATA
-                ],
-            )
 
             await conn.executemany(
                 """
@@ -482,20 +632,9 @@ class PostgresStorage:
                         item["answer"],
                         json.dumps(item["keywords"], ensure_ascii=False),
                     )
-                    for item in DEFAULT_FAQ_DATA
+                    for item in missing
                 ],
             )
-
-            booked_rows = [
-                (apt["id"], start_d, end_d)
-                for apt in DEFAULT_APARTMENTS_DATA
-                for start_d, end_d in apt["booked_ranges"]
-            ]
-            if booked_rows:
-                await conn.executemany(
-                    "INSERT INTO booked_ranges (apartment_id, check_in, check_out) VALUES ($1, $2, $3)",
-                    booked_rows,
-                )
 
     async def close(self) -> None:
         if self._pool:
@@ -555,6 +694,7 @@ class PostgresApartmentRepository:
             "db_id": db_id,
             "num_in_sheet": num,
             "title": title,
+            "city": "Владикавказ",
             "address": address,
             "district": district,
             "rooms": rooms_raw or str(rooms_int),
@@ -574,16 +714,22 @@ class PostgresApartmentRepository:
     async def get_by_id(self, apartment_id: str) -> dict[str, Any] | None:
         num = parse_apartment_ref(apartment_id)
         async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT * FROM apartments WHERE LOWER(id) = LOWER($1)",
-                apartment_id.strip(),
-            )
-            return dict(row) if row else None
+            if num is not None:
+                row = await conn.fetchrow(
+                    "SELECT * FROM public.apartments WHERE num_in_sheet = $1 OR id = $1 LIMIT 1",
+                    num,
+                )
+            else:
+                row = await conn.fetchrow(
+                    "SELECT * FROM public.apartments WHERE LOWER(address) LIKE LOWER($1) ORDER BY num_in_sheet LIMIT 1",
+                    f"%{apartment_id.strip()}%",
+                )
+            return self._row_to_apartment(row) if row else None
 
     async def get_all(self) -> list[dict[str, Any]]:
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch("SELECT * FROM apartments ORDER BY rating DESC")
-            return [dict(row) for row in rows]
+            rows = await conn.fetch("SELECT * FROM public.apartments ORDER BY num_in_sheet ASC, id ASC")
+            return [self._row_to_apartment(row) for row in rows]
 
     async def is_available(self, apartment_id: str, check_in: date, check_out: date) -> bool:
         num = parse_apartment_ref(apartment_id)
@@ -593,13 +739,14 @@ class PostgresApartmentRepository:
             overlap = await conn.fetchval(
                 """
                 SELECT EXISTS (
-                    SELECT 1 FROM booked_ranges
-                    WHERE LOWER(apartment_id) = LOWER($1)
-                      AND check_in < $3
-                      AND check_out > $2
+                    SELECT 1
+                    FROM public.apartment_bookings b
+                    JOIN public.apartments a ON a.id = b.apartment_id
+                    WHERE (a.id = $1 OR a.num_in_sheet = $1)
+                      AND daterange(b.date_from, b.date_to, '[)') && daterange($2::date, $3::date, '[)')
                 )
                 """,
-                apartment_id.strip(),
+                num,
                 check_in,
                 check_out,
             )
@@ -654,12 +801,47 @@ class PostgresApartmentRepository:
                 for r in rows
             ]
 
-    async def get_next_booking(self, apartment_id: str) -> dict[str, Any] | None:
-        """Возвращает ближайший интервал занятости/заглушки (date_to > CURRENT_DATE)."""
+    async def get_next_booking(
+        self,
+        apartment_id: str,
+        check_in: date | None = None,
+        check_out: date | None = None,
+    ) -> dict[str, Any] | None:
+        """Возвращает интервал занятости/заглушки и дату освобождения квартиры."""
         num = parse_apartment_ref(apartment_id)
         if num is None:
             return None
         async with self._pool.acquire() as conn:
+            if check_in and check_out:
+                rows = await conn.fetch(
+                    """
+                    SELECT a.num_in_sheet, b.date_from, b.date_to, b.kind
+                    FROM public.apartment_bookings b
+                    JOIN public.apartments a ON a.id = b.apartment_id
+                    WHERE (a.id = $1 OR a.num_in_sheet = $1)
+                      AND b.date_to > $2::date
+                    ORDER BY b.date_from ASC
+                    """,
+                    num,
+                    check_in,
+                )
+                overlapping = [
+                    r for r in rows if not (check_out <= r["date_from"] or check_in >= r["date_to"])
+                ]
+                if not overlapping:
+                    return None
+                first_row = overlapping[0]
+                cur_end = first_row["date_to"]
+                for r in rows:
+                    if r["date_from"] >= first_row["date_from"] and r["date_from"] <= cur_end and r["date_to"] > cur_end:
+                        cur_end = r["date_to"]
+                return {
+                    "apartment_id": f"apt-{int(first_row['num_in_sheet']):02d}",
+                    "date_from": first_row["date_from"],
+                    "date_to": cur_end,
+                    "kind": first_row["kind"],
+                }
+
             row = await conn.fetchrow(
                 """
                 SELECT a.num_in_sheet, b.date_from, b.date_to, b.kind
@@ -752,17 +934,20 @@ class PostgresFaqRepository:
 
     async def search(self, query: str, apartment_id: str | None = None) -> dict[str, Any] | None:
         async with self._pool.acquire() as conn:
-            query_lower = query.lower()
+            query_lower = query.lower().strip()
             rows = await conn.fetch("SELECT * FROM faq_entries")
+            best_row: dict[str, Any] | None = None
+            best_score = 0
             for row in rows:
+                if apartment_id is not None and row["apartment_id"] not in (None, apartment_id):
+                    continue
                 raw_kw = row["keywords"]
                 keywords = json.loads(raw_kw) if isinstance(raw_kw, str) else (raw_kw or [])
-                question = row["question"].lower()
-                answer = row["answer"].lower()
-                if any(kw in query_lower for kw in keywords) or query_lower in question or query_lower in answer:
-                    if apartment_id is None or row["apartment_id"] in (None, apartment_id):
-                        return dict(row)
-            return None
+                score = _score_faq_row(query_lower, row["question"].lower(), row["answer"].lower(), keywords)
+                if score > best_score:
+                    best_score = score
+                    best_row = dict(row)
+            return best_row
 
 
 class PostgresLeadRepository:
@@ -794,6 +979,21 @@ class PostgresLeadRepository:
                 lead.get("notes"),
             )
         return lead_id
+
+    async def get_by_id(self, lead_id: str) -> dict[str, Any] | None:
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM leads WHERE id = $1", lead_id)
+            return dict(row) if row else None
+
+    async def update_status(self, lead_id: str, status: str, reject_reason: str | None = None) -> bool:
+        async with self._pool.acquire() as conn:
+            res = await conn.execute(
+                "UPDATE leads SET status = $2, reject_reason = COALESCE($3, reject_reason) WHERE id = $1",
+                lead_id,
+                status,
+                reject_reason,
+            )
+            return not res.endswith(" 0")
 
 
 class PostgresEscalationRepository:

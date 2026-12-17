@@ -149,6 +149,8 @@ class ManagerRelay:
             "active_clients": dict(data.get("active_clients") or {}),
             "active_client_id": data.get("active_client_id"),
             "msg_map": dict(data.get("msg_map") or {}),
+            "pending_leads": dict(data.get("pending_leads") or {}),
+            "pending_rejection": data.get("pending_rejection"),
         }
 
     async def _save_state(self, state: dict[str, Any]) -> None:
@@ -237,3 +239,59 @@ class ManagerRelay:
         async with self._lock:
             state = await self._load_state()
             return str(state["active_clients"].get(cid) or f"ID: {cid}")
+
+    async def register_pending_lead(
+        self,
+        event: HandoverEvent,
+        manager_message_id: int | None = None,
+    ) -> None:
+        if not event.lead_id:
+            return
+        async with self._lock:
+            state = await self._load_state()
+            state["pending_leads"][event.lead_id] = {
+                "lead_id": event.lead_id,
+                "user_id": event.user_id,
+                "apartment_id": event.apartment_id,
+                "apartment_title": event.apartment_title,
+                "check_in": event.check_in,
+                "check_out": event.check_out,
+                "guests": event.guests,
+                "status": "pending",
+                "manager_message_id": manager_message_id,
+            }
+            await self._save_state(state)
+
+    async def get_pending_lead(self, lead_id: str) -> dict[str, Any] | None:
+        async with self._lock:
+            state = await self._load_state()
+            item = state["pending_leads"].get(lead_id)
+            return dict(item) if isinstance(item, dict) else None
+
+    async def mark_lead_resolved(self, lead_id: str, status: str) -> None:
+        async with self._lock:
+            state = await self._load_state()
+            if lead_id in state["pending_leads"]:
+                state["pending_leads"][lead_id]["status"] = status
+            if (state.get("pending_rejection") or {}).get("lead_id") == lead_id:
+                state["pending_rejection"] = None
+            await self._save_state(state)
+
+    async def set_pending_rejection(self, lead_id: str, manager_message_id: int | None = None) -> None:
+        async with self._lock:
+            state = await self._load_state()
+            state["pending_rejection"] = {
+                "lead_id": lead_id,
+                "manager_message_id": manager_message_id,
+            }
+            await self._save_state(state)
+
+    async def pop_pending_rejection(self) -> dict[str, Any] | None:
+        async with self._lock:
+            state = await self._load_state()
+            pending = state.get("pending_rejection")
+            if not pending:
+                return None
+            state["pending_rejection"] = None
+            await self._save_state(state)
+            return dict(pending)

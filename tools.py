@@ -109,7 +109,7 @@ class RentalTools:
         available = await maybe_await(
             self.apartments_repo.is_available(apartment["id"], check_in, check_out)
         )
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "apartment_id": apartment["id"],
             "title": apartment["title"],
@@ -119,6 +119,18 @@ class RentalTools:
             "check_in": check_in.isoformat(),
             "check_out": check_out.isoformat(),
         }
+        if not available and hasattr(self.apartments_repo, "get_next_booking"):
+            try:
+                next_booking = await maybe_await(
+                    self.apartments_repo.get_next_booking(apartment["id"], check_in, check_out)
+                )
+            except TypeError:
+                next_booking = await maybe_await(self.apartments_repo.get_next_booking(apartment["id"]))
+            if next_booking:
+                result["booked_from"] = next_booking["date_from"].isoformat()
+                result["booked_until"] = next_booking["date_to"].isoformat()
+                result["booking_kind"] = next_booking["kind"]
+        return result
 
     async def _search_available_by_location(
         self,
@@ -136,14 +148,25 @@ class RentalTools:
 
         matched: list[dict[str, Any]] = []
         for apt in all_apartments:
-            if district and not self._matches_district(district, str(apt.get("district") or "")):
-                continue
-            if address and not self._matches_address(address, str(apt.get("address") or "")):
-                continue
+            apt_district = str(apt.get("district") or "")
+            apt_city = str(apt.get("city") or "")
+            apt_address = str(apt.get("address") or "")
+            if district:
+                matches_dist = self._matches_district(district, apt_district)
+                matches_city = bool(apt_city) and self._matches_district(district, apt_city)
+                if not (matches_dist or matches_city):
+                    continue
+            if address:
+                matches_addr = self._matches_address(address, apt_address)
+                matches_addr_city = bool(apt_city) and self._matches_district(address, apt_city)
+                if not (matches_addr or matches_addr_city):
+                    continue
             matched.append(apt)
 
         dates_checked = bool(check_in and check_out)
+        today = self.today_fn() if self.today_fn else date.today()
         available_apartments: list[dict[str, Any]] = []
+        busy_release_dates: list[date] = []
         for apt in matched:
             if guests is not None and guests > int(apt.get("max_guests") or 0):
                 continue
@@ -153,19 +176,37 @@ class RentalTools:
                     self.apartments_repo.is_available(apt["id"], check_in, check_out)
                 )
                 if not is_free:
+                    if hasattr(self.apartments_repo, "get_next_booking"):
+                        try:
+                            nb = await maybe_await(
+                                self.apartments_repo.get_next_booking(apt["id"], check_in, check_out)
+                            )
+                        except TypeError:
+                            nb = await maybe_await(self.apartments_repo.get_next_booking(apt["id"]))
+                        if nb and nb.get("date_to"):
+                            busy_release_dates.append(nb["date_to"])
                     continue
-            available_apartments.append(
-                {
-                    "apartment_id": apt["id"],
-                    "title": apt["title"],
-                    "city": apt.get("city") or "",
-                    "district": apt.get("district") or "",
-                    "address": apt.get("address") or "Адрес уточняется",
-                    "rooms": apt.get("rooms"),
-                    "max_guests": apt.get("max_guests"),
-                    "price_per_night": apt.get("price_per_night"),
-                }
-            )
+
+            apt_item: dict[str, Any] = {
+                "apartment_id": apt["id"],
+                "title": apt["title"],
+                "city": apt.get("city") or "",
+                "district": apt.get("district") or "",
+                "address": apt.get("address") or "Адрес уточняется",
+                "rooms": apt.get("rooms"),
+                "max_guests": apt.get("max_guests"),
+                "price_per_night": apt.get("price_per_night"),
+            }
+            if not dates_checked and hasattr(self.apartments_repo, "get_next_booking"):
+                try:
+                    nb = await maybe_await(self.apartments_repo.get_next_booking(apt["id"]))
+                except TypeError:
+                    nb = None
+                if nb and nb.get("date_from") and nb.get("date_to"):
+                    apt_item["booked_from"] = nb["date_from"].isoformat()
+                    apt_item["booked_until"] = nb["date_to"].isoformat()
+                    apt_item["currently_occupied"] = bool(nb["date_from"] <= today < nb["date_to"])
+            available_apartments.append(apt_item)
 
         return {
             "ok": True,
@@ -177,6 +218,7 @@ class RentalTools:
             "dates_checked": dates_checked,
             "matched_total": len(matched),
             "apartments": available_apartments,
+            "nearest_free_date": min(busy_release_dates).isoformat() if busy_release_dates else None,
         }
 
     @staticmethod
@@ -307,6 +349,7 @@ class RentalTools:
             "ok": True,
             "apartment_id": apartment["id"],
             "title": apartment["title"],
+            "guests": guests,
             "nights": nights,
             "price_per_night": price_per_night,
             "cleaning_fee": cleaning_fee,
@@ -328,6 +371,74 @@ class RentalTools:
         assert self.faq_repo is not None
         faq_row = await maybe_await(self.faq_repo.search(query, apartment_id))
         if apt is not None:
+            q_lower = query.lower()
+            asks_capacity = any(tok in q_lower for tok in ("гост", "вмест", "человек", "спальн", "мест"))
+            amenities_list = [
+                "Wi-Fi" if str(a).lower() in ("wifi", "wi-fi") else str(a)
+                for a in (apt.get("amenities") or [])
+            ]
+            amenities_text = ", ".join(amenities_list)
+            desc_text = str(apt.get("description") or "").strip()
+            renovation_text = str(apt.get("renovation_info") or "").strip()
+            searchable_text = " ".join(
+                part for part in (amenities_text, desc_text, renovation_text) if part
+            ).lower()
+            combined_info = "; ".join(
+                part
+                for part in (
+                    f"Удобства: {amenities_text}" if amenities_text else "",
+                    f"Ремонт/оснащение: {renovation_text}" if renovation_text else "",
+                    desc_text,
+                )
+                if part
+            )
+
+            feature_groups: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+                ("кухня", ("кухн", "гарнитур"), ("кухн", "гарнитур", "плит")),
+                ("Wi-Fi / интернет", ("wifi", "wi-fi", "вай", "интернет"), ("wifi", "wi-fi", "вай", "интернет")),
+                ("парковка", ("парков",), ("парков", "паркинг")),
+                ("кондиционер", ("кондиц",), ("кондиц",)),
+                ("стиральная машина", ("стирал",), ("стирал",)),
+                ("лифт", ("лифт",), ("лифт",)),
+                ("мебель", ("мебел", "диван", "кроват", "шкаф", "стол"), ("мебел", "диван", "кроват", "шкаф", "стол")),
+                ("балкон", ("балкон", "лоджи"), ("балкон", "лоджи")),
+                ("телевизор", ("телевиз", "тв"), ("телевиз", "тв", "smart")),
+                ("бытовая техника / посуда", ("фен", "утюг", "холодильн", "микроволн", "посуд", "чайник"), ("фен", "утюг", "холодильн", "микроволн", "посуд", "чайник")),
+            )
+
+            matched_features = [
+                (label, any(m in searchable_text for m in search_stems))
+                for label, q_stems, search_stems in feature_groups
+                if any(qs in q_lower for qs in q_stems)
+            ]
+
+            if asks_capacity:
+                default_answer = f"Квартира {apt['title']} ({apt['id']}) вмещает до {apt['max_guests']} гостей. {combined_info}".strip()
+            elif matched_features:
+                present = [lbl for lbl, ok in matched_features if ok]
+                missing = [lbl for lbl, ok in matched_features if not ok]
+                if present and not missing:
+                    default_answer = f"По квартире {apt['title']} ({apt['id']}) указано ({', '.join(present)}): {combined_info}"
+                elif missing and not present:
+                    known_part = f" Из указанного в карточке: {combined_info.rstrip('.')}." if combined_info else ""
+                    default_answer = (
+                        f"В описании квартиры {apt['title']} ({apt['id']}) нет точной информации о наличии: {', '.join(missing)}.{known_part} "
+                        "Могу уточнить у менеджера или собственника — написать «передать менеджеру»?"
+                    )
+                else:
+                    default_answer = (
+                        f"По квартире {apt['title']} ({apt['id']}) подтверждено: {', '.join(present)}; "
+                        f"нет точных данных про: {', '.join(missing)}. ({combined_info})"
+                    )
+            elif "удобств" in q_lower:
+                default_answer = (
+                    f"По квартире {apt['title']} ({apt['id']}): {combined_info}"
+                    if combined_info
+                    else f"По квартире {apt['title']} ({apt['id']}) список удобств не заполнен — уточните у менеджера."
+                )
+            else:
+                default_answer = combined_info or f"Квартира {apt['title']}, до {apt['max_guests']} гостей."
+
             return {
                 "ok": True,
                 "found": True,
@@ -335,14 +446,46 @@ class RentalTools:
                 "title": apt["title"],
                 "deposit": apt.get("deposit", 0),
                 "max_guests": apt["max_guests"],
-                "rules": apt.get("description") or "",
-                "answer": faq_row["answer"] if faq_row else (apt.get("description") or ""),
+                "amenities": amenities_list,
+                "rules": desc_text,
+                "answer": faq_row["answer"] if faq_row else default_answer,
             }
         if faq_row:
             return {"ok": True, "found": True, "answer": faq_row["answer"]}
         return {"ok": True, "found": False, "message": "Ответ по данному вопросу не найден в FAQ."}
 
     async def _create_lead(self, decision: AgentDecision, user_id: int | str | None) -> dict[str, Any]:
+        if (
+            decision.apartment_id
+            and decision.check_in
+            and decision.check_out
+            and self.apartments_repo is not None
+        ):
+            apt = await maybe_await(self.apartments_repo.get_by_id(decision.apartment_id))
+            if apt is not None:
+                is_free = await maybe_await(
+                    self.apartments_repo.is_available(apt["id"], decision.check_in, decision.check_out)
+                )
+                if not is_free:
+                    booked_until = None
+                    if hasattr(self.apartments_repo, "get_next_booking"):
+                        try:
+                            nb = await maybe_await(
+                                self.apartments_repo.get_next_booking(apt["id"], decision.check_in, decision.check_out)
+                            )
+                        except TypeError:
+                            nb = await maybe_await(self.apartments_repo.get_next_booking(apt["id"]))
+                        if nb and nb.get("date_to"):
+                            booked_until = nb["date_to"].isoformat()
+                    return {
+                        "ok": False,
+                        "error": "apartment_unavailable_for_dates",
+                        "apartment_id": apt["id"],
+                        "title": apt["title"],
+                        "booked_until": booked_until,
+                        "message": "Выбранная квартира уже занята на указанные даты.",
+                    }
+
         booking_id: int | None = None
         if (
             self.hold_dates_on_lead
@@ -473,3 +616,70 @@ class RentalTools:
             )
         )
         return {"ok": True, "removed": removed}
+
+    async def confirm_lead_booking(
+        self,
+        lead_id: str,
+        apartment_id: str | None = None,
+        check_in: date | None = None,
+        check_out: date | None = None,
+    ) -> dict[str, Any]:
+        """Подтверждает бронь по заявке менеджером и записывает её в public.apartment_bookings."""
+        lead: dict[str, Any] | None = None
+        if self.leads_repo is not None and hasattr(self.leads_repo, "get_by_id"):
+            lead = await maybe_await(self.leads_repo.get_by_id(lead_id))
+
+        apt_id = apartment_id or (lead.get("apartment_id") if lead else None)
+        d_in = check_in or (lead.get("check_in") if lead else None)
+        d_out = check_out or (lead.get("check_out") if lead else None)
+        user_id = lead.get("user_id") if lead else None
+
+        if isinstance(d_in, str):
+            d_in = date.fromisoformat(d_in)
+        if isinstance(d_out, str):
+            d_out = date.fromisoformat(d_out)
+
+        if not apt_id or not d_in or not d_out:
+            return {
+                "ok": False,
+                "error": "missing_booking_parameters",
+                "message": "В заявке не указаны квартира или даты заезда/выезда.",
+            }
+
+        booking_res = await self.add_booking_stub(
+            str(apt_id),
+            d_in,
+            d_out,
+            kind="booked",
+            comment=f"Подтверждено менеджером по заявке {lead_id} (клиент {user_id or 'unknown'})",
+        )
+        if not booking_res.get("ok"):
+            return booking_res
+
+        if self.leads_repo is not None and hasattr(self.leads_repo, "update_status"):
+            await maybe_await(self.leads_repo.update_status(lead_id, "confirmed"))
+
+        return {
+            "ok": True,
+            "lead_id": lead_id,
+            "booking_id": booking_res.get("booking_id"),
+            "apartment_id": booking_res.get("apartment_id") or str(apt_id),
+            "check_in": d_in.isoformat(),
+            "check_out": d_out.isoformat(),
+            "user_id": user_id,
+        }
+
+    async def reject_lead_booking(self, lead_id: str, reason: str) -> dict[str, Any]:
+        """Отклоняет бронь по заявке менеджером с указанием причины (в apartment_bookings ничего не пишет)."""
+        clean_reason = reason.strip() or "Без указания причины"
+        lead: dict[str, Any] | None = None
+        if self.leads_repo is not None and hasattr(self.leads_repo, "get_by_id"):
+            lead = await maybe_await(self.leads_repo.get_by_id(lead_id))
+        if self.leads_repo is not None and hasattr(self.leads_repo, "update_status"):
+            await maybe_await(self.leads_repo.update_status(lead_id, "rejected", reject_reason=clean_reason))
+        return {
+            "ok": True,
+            "lead_id": lead_id,
+            "reason": clean_reason,
+            "user_id": lead.get("user_id") if lead else None,
+        }

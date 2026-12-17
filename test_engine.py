@@ -518,12 +518,12 @@ class TestZoanEngineStress(unittest.IsolatedAsyncioTestCase):
                     raise RuntimeError("DB connection lost")
                 return await super().aexecute(decision, user_id)
 
-        # 1. Неразрешённое действие не должно доходить до вызова инструмента.
+        # 1. Неразрешённое действие не должно доходить до вызова инструмента и эскалируется.
         bad_llm = FakeLLM([json.dumps({"action": "delete_all"}), json.dumps({"action": "delete_all"})])
         engine_bad = ZoanEngine(llm=bad_llm, tools=SpyTools())
         res_bad = await engine_bad.handle_message(903, "удали всё")
         self.assertEqual(called, [])
-        self.assertEqual(res_bad.action, "ask_clarification")
+        self.assertEqual(res_bad.action, "escalate")
 
         # 2. Сбой инструмента обрабатывается безопасно без утечки исключения.
         fail_llm = FakeLLM(
@@ -560,7 +560,97 @@ class TestZoanEngineStress(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(called_actions, ["check_availability"])
         self.assertIn("занята", decision.reply)
+        self.assertIn("2027-06-14", decision.reply)
         self.assertNotIn("Залог", decision.reply)
+
+    async def test_manager_confirm_and_reject_lead_booking(self) -> None:
+        tools = RentalTools(today_fn=lambda: date(2026, 12, 6), hold_dates_on_lead=False)
+
+        # 1. Создаём заявку — даты ещё свободны, бронь не создана.
+        lead_1 = await tools.aexecute(
+            AgentDecision.model_validate(
+                {
+                    "action": "create_lead",
+                    "summary": "Заявка apt-01",
+                    "apartment_id": "apt-01",
+                    "check_in": "2027-08-10",
+                    "check_out": "2027-08-14",
+                    "guests": 2,
+                }
+            ),
+            user_id=801,
+        )
+        self.assertTrue(lead_1["ok"])
+        avail_before = await tools.aexecute(
+            AgentDecision.model_validate(
+                {"action": "check_availability", "apartment_id": "apt-01", "check_in": "2027-08-10", "check_out": "2027-08-14"}
+            ),
+            user_id=802,
+        )
+        self.assertTrue(avail_before["available"])
+
+        # 2. Менеджер подтверждает бронь -> даты становятся заняты, статус confirmed.
+        conf = await tools.confirm_lead_booking(lead_1["lead_id"])
+        self.assertTrue(conf["ok"])
+        avail_after = await tools.aexecute(
+            AgentDecision.model_validate(
+                {"action": "check_availability", "apartment_id": "apt-01", "check_in": "2027-08-10", "check_out": "2027-08-14"}
+            ),
+            user_id=802,
+        )
+        self.assertFalse(avail_after["available"])
+        saved_lead_1 = tools.leads_repo.get_by_id(lead_1["lead_id"])  # type: ignore[union-attr]
+        self.assertEqual(saved_lead_1["status"], "confirmed")
+
+        # 3. Менеджер отклоняет другую заявку с причиной -> даты остаются свободны.
+        lead_2 = await tools.aexecute(
+            AgentDecision.model_validate(
+                {
+                    "action": "create_lead",
+                    "summary": "Заявка apt-03",
+                    "apartment_id": "apt-03",
+                    "check_in": "2027-09-01",
+                    "check_out": "2027-09-05",
+                    "guests": 2,
+                }
+            ),
+            user_id=803,
+        )
+        rej = await tools.reject_lead_booking(lead_2["lead_id"], "Собственник закрыл даты на ремонт")
+        self.assertTrue(rej["ok"])
+        avail_rej = await tools.aexecute(
+            AgentDecision.model_validate(
+                {"action": "check_availability", "apartment_id": "apt-03", "check_in": "2027-09-01", "check_out": "2027-09-05"}
+            ),
+            user_id=804,
+        )
+        self.assertTrue(avail_rej["available"])
+        saved_lead_2 = tools.leads_repo.get_by_id(lead_2["lead_id"])  # type: ignore[union-attr]
+        self.assertEqual(saved_lead_2["status"], "rejected")
+        self.assertEqual(saved_lead_2["reject_reason"], "Собственник закрыл даты на ремонт")
+
+    async def test_session_expires_after_ttl(self) -> None:
+        now = [1_000_000.0]
+        engine = ZoanEngine(
+            llm=MockLLMClient(),
+            tools=RentalTools(today_fn=lambda: date(2026, 12, 6)),
+            use_mock_agent=True,
+            fast_tool_reply=True,
+            today_fn=lambda: date(2026, 12, 6),
+            session_ttl_seconds=14400,  # 4 часа
+            time_fn=lambda: now[0],
+        )
+        await engine.handle_message(888, "apt-02 с 10 по 14 июня 2027 для 2 гостей")
+        # Через 3 часа память ещё сохраняется.
+        now[0] += 3 * 3600
+        s_active = await engine._load_session(888)
+        self.assertEqual(s_active.last_parameters.get("apartment_id"), "apt-02")
+
+        # Через 4 часа + 1 секунда старая сессия автоматически сбрасывается.
+        now[0] += 3601
+        s_expired = await engine._load_session(888)
+        self.assertEqual(s_expired.messages, [])
+        self.assertEqual(s_expired.last_parameters, {})
 
     def test_current_date_in_timezone_works(self) -> None:
         self.assertIsInstance(current_date_in_timezone("Europe/Moscow"), date)
@@ -585,16 +675,16 @@ class TestZoanEngineStress(unittest.IsolatedAsyncioTestCase):
         # 2. В районе Арбат с 10 по 14 июня 2027 apt-02 занята, поэтому показывается только доступная apt-05 с адресом.
         r2 = await engine.handle_message(950, "район Арбат")
         self.assertEqual(r2.action, "ask_clarification")
-        self.assertIn("apt-05", r2.reply)
+        self.assertIn("Квартира 5", r2.reply)
         self.assertIn("Староконюшенный пер., д. 5, кв. 12", r2.reply)
-        self.assertNotIn("apt-02", r2.reply)
+        self.assertNotIn("Квартира 2", r2.reply)
 
         # 3. В Центральном районе на эти даты доступны обе квартиры — показываются обе с адресами.
         r3 = await engine.handle_message(950, "А в Центральном районе?")
         self.assertEqual(r3.action, "ask_clarification")
-        self.assertIn("apt-01", r3.reply)
+        self.assertIn("Квартира 1", r3.reply)
         self.assertIn("ул. Тверская, д. 12, кв. 45", r3.reply)
-        self.assertIn("apt-04", r3.reply)
+        self.assertIn("Квартира 4", r3.reply)
         self.assertIn("ул. Петровка, д. 19, кв. 8", r3.reply)
 
     async def test_address_search_and_fast_tool_reply_for_district(self) -> None:
@@ -611,9 +701,9 @@ class TestZoanEngineStress(unittest.IsolatedAsyncioTestCase):
         engine = ZoanEngine(llm=llm, tools=tools, fast_tool_reply=True, today_fn=lambda: date(2026, 12, 6))
         decision = await engine.handle_message(951, "Покажи квартиры в Невском районе")
         self.assertEqual(len(llm.calls), 1)
-        self.assertIn("apt-03", decision.reply)
+        self.assertIn("Квартира 3", decision.reply)
         self.assertIn("Невский проспект, д. 85, кв. 14", decision.reply)
-        self.assertIn("apt-06", decision.reply)
+        self.assertIn("Квартира 6", decision.reply)
         self.assertIn("ул. Восстания, д. 18, кв. 7", decision.reply)
 
     async def test_handover_events_and_manager_notifications_for_all_three_reasons(self) -> None:
