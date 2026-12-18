@@ -79,11 +79,6 @@ VALUES
 ON CONFLICT (num_in_sheet) DO NOTHING;          -- Пропускаем строку, если num_in_sheet уже есть
 
 
-SELECT id, num_in_sheet, city, address, price_per_night -- Выбираем поля включая город
-FROM public.apartments                            -- Из таблицы квартир
-ORDER BY num_in_sheet;                            -- Сортируем по номеру из исходного списка
-
-
 CREATE EXTENSION IF NOT EXISTS btree_gist;        -- Подключаем расширение для EXCLUDE с интервалами дат
 
 
@@ -121,4 +116,76 @@ CREATE TABLE IF NOT EXISTS public.apartment_bookings (
 
 CREATE INDEX IF NOT EXISTS idx_bookings_apartment_dates
     ON public.apartment_bookings (apartment_id, date_from, date_to); -- Индекс для поиска по квартире и датам
+
+-- ============================================================================
+-- Служебные таблицы бота Zoan (диалоги, сессии, FAQ, заявки, эскалации)
+-- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;          -- Для gen_random_uuid() на старых версиях PostgreSQL
+
+CREATE TABLE IF NOT EXISTS public.conversations (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(), -- Уникальный ID диалога
+    user_id VARCHAR(255) NOT NULL,                 -- ID пользователя в канале (Telegram / Web)
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(), -- Время создания диалога
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()  -- Время последнего обновления диалога
+);
+
+CREATE TABLE IF NOT EXISTS public.messages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(), -- Уникальный ID сообщения
+    conversation_id UUID REFERENCES public.conversations(id) ON DELETE CASCADE, -- Ссылка на диалог
+    role VARCHAR(50) NOT NULL,                     -- Роль отправителя: user / assistant
+    content TEXT NOT NULL,                         -- Текст сообщения или JSON-решение
+    external_message_id VARCHAR(255) UNIQUE,     -- Внешний ID для защиты от повторной обработки
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() -- Время сохранения сообщения
+);
+
+CREATE TABLE IF NOT EXISTS public.sessions (
+    user_id VARCHAR(255) PRIMARY KEY,              -- ID пользователя (или '__manager_relay__' для маршрутизации)
+    data JSONB NOT NULL,                           -- История сообщений, собранные параметры и updated_at для TTL
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() -- Время последнего обновления сессии
+);
+
+CREATE TABLE IF NOT EXISTS public.faq_entries (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(), -- Уникальный ID вопроса FAQ
+    question TEXT NOT NULL,                        -- Текст часто задаваемого вопроса
+    answer TEXT NOT NULL,                          -- Готовый ответ для пользователя
+    apartment_id VARCHAR(50),                      -- ID квартиры (NULL — общий вопрос для всех объектов)
+    keywords JSONB DEFAULT '[]'::jsonb             -- Ключевые слова для ранжирования поиска по FAQ
+);
+
+CREATE TABLE IF NOT EXISTS public.leads (
+    id VARCHAR(64) PRIMARY KEY,                    -- Уникальный ID заявки (lead-xxxxxxxx)
+    user_id VARCHAR(255) NOT NULL,                 -- ID клиента, оставившего заявку
+    summary TEXT NOT NULL,                         -- Краткое описание запроса для менеджера
+    name VARCHAR(255),                             -- Имя клиента (если указано)
+    phone VARCHAR(50),                             -- Контактный телефон клиента
+    preferred_contact VARCHAR(50),                 -- Предпочтительный способ связи
+    apartment_id VARCHAR(50),                      -- Выбранная квартира (например, apt-01) или NULL при общем подборе
+    check_in DATE,                                 -- Дата заезда
+    check_out DATE,                                -- Дата выезда
+    guests INT,                                    -- Количество гостей
+    budget_per_night INT,                          -- Ориентировочный бюджет за ночь (₽)
+    notes TEXT,                                    -- Дополнительные пожелания клиента
+    status VARCHAR(50) DEFAULT 'pending',          -- Статус заявки: pending / confirmed / rejected
+    reject_reason TEXT,                            -- Причина отмены заявки менеджером (если status = 'rejected')
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() -- Время создания заявки
+);
+
+ALTER TABLE public.leads ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'pending';
+ALTER TABLE public.leads ADD COLUMN IF NOT EXISTS reject_reason TEXT;
+
+CREATE TABLE IF NOT EXISTS public.escalations (
+    id VARCHAR(64) PRIMARY KEY,                    -- Уникальный ID тикета эскалации (esc-xxxxxxxx)
+    user_id VARCHAR(255) NOT NULL,                 -- ID клиента
+    conversation_id UUID,                          -- ID диалога (опционально)
+    reason TEXT NOT NULL,                          -- Причина перевода на оператора
+    urgency VARCHAR(50) DEFAULT 'normal',          -- Срочность: low / normal / high / emergency
+    summary TEXT,                                  -- Краткая сводка проблемы
+    status VARCHAR(50) DEFAULT 'pending',          -- Статус обработки оператором
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() -- Время создания эскалации
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON public.messages(conversation_id); -- Быстрый выбор сообщений диалога
+CREATE INDEX IF NOT EXISTS idx_messages_external_id ON public.messages(external_message_id); -- Дедупликация по external_message_id
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON public.sessions(user_id);         -- Индекс для поиска сессии пользователя
 

@@ -361,6 +361,31 @@ class RentalTools:
         }
 
     async def _search_faq(self, query: str, apartment_id: str | None) -> dict[str, Any]:
+        q_norm = query.lower().strip()
+        is_faq_overview = any(
+            phrase in q_norm
+            for phrase in (
+                "часто задаваем",
+                "частые вопрос",
+                "список вопрос",
+                "какие вопрос",
+                "что можно спрос",
+                "faq",
+            )
+        )
+        assert self.faq_repo is not None
+        if is_faq_overview:
+            questions: list[str] = []
+            if hasattr(self.faq_repo, "list_questions"):
+                questions = await maybe_await(self.faq_repo.list_questions())
+            if questions:
+                bullets = "\n".join(f"• {q}" for q in questions)
+                return {
+                    "ok": True,
+                    "found": True,
+                    "answer": f"Вот все частые вопросы:\n{bullets}\n\nНапишите любой из них или задайте вопрос своими словами — я сразу отвечу!",
+                }
+
         apt: dict[str, Any] | None = None
         if apartment_id:
             assert self.apartments_repo is not None
@@ -368,7 +393,6 @@ class RentalTools:
             if not apt:
                 return {"ok": False, "error": "apartment_not_found"}
 
-        assert self.faq_repo is not None
         faq_row = await maybe_await(self.faq_repo.search(query, apartment_id))
         if apt is not None:
             q_lower = query.lower()

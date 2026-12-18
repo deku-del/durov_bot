@@ -481,6 +481,9 @@ class InMemoryFaqRepository:
                 best_row = dict(row)
         return best_row
 
+    def list_questions(self) -> list[str]:
+        return [str(row["question"]) for row in self._entries]
+
 
 @dataclass
 class InMemoryRecordRepository:
@@ -948,6 +951,11 @@ class PostgresFaqRepository:
                     best_score = score
                     best_row = dict(row)
             return best_row
+
+    async def list_questions(self) -> list[str]:
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch("SELECT question FROM faq_entries ORDER BY id")
+            return [str(r["question"]) for r in rows]
 
 
 class PostgresLeadRepository:
